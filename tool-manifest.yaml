@@ -1,0 +1,64 @@
+apiVersion: edgetools.io/v1alpha1
+kind: ToolManifest
+metadata:
+  id: edgetools-revkit2-rs
+  version: "0.2.0"
+  title: "RevKit2 Rust Binary Triage & RE Engine"
+  summary: "Zero-dependency, offline static binary analysis and RE/CTF triage for ELF, PE, WASM, PYC, ZIP/APK/JAR, and raw binaries with fingerprinting, anti-debug profiling, XOR/Base64/Hex/flag hunting, carving hints, entry-point disassembly, hexdump, 10-stage NDJSON progress, and deterministic audit trails."
+  channel: official-open-source
+  license: MIT
+  repository: https://github.com/jwawawawwa/EdgeAgentsTools
+runtime:
+  protocol: cli-json
+  image: ghcr.io/edgetools/edgetools-revkit2-rs@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  keepWarm: false
+  entrypoint:
+    - /usr/local/bin/edgetools-revkit2-rs
+caching:
+  ttlSeconds: 3600
+permissions:
+  network:
+    mode: none
+    allowHosts: []
+    allowPorts: []
+  llm:
+    allowGateway: false
+  filesystem:
+    readOnlyRoot: true
+    workspaceMount: /workspace
+  resources:
+    cpuMillicores: 500
+    memoryMB: 128
+    timeoutSeconds: 60
+inputSchema:
+  type: object
+  required:
+    - input_file
+  properties:
+    input_file:
+      type: string
+      minLength: 1
+      description: "Read-only staged binary path inside container (e.g. /inputs/sample.exe)."
+    output_dir:
+      type: string
+      description: "Container output artifact directory (use /outputs to publish downloadable report.json & audit.json)."
+    max_input_bytes:
+      type: integer
+      minimum: 1
+      maximum: 67108864
+      default: 67108864
+      description: "Maximum input file size in bytes (default 64 MiB)."
+    enable_xor_scan:
+      type: boolean
+      default: true
+      description: "Enable fast single-byte XOR hidden-string/flag scanning."
+    hexdump_offset:
+      type: integer
+      minimum: 0
+      description: "Optional file offset for interactive Hex+ASCII inspection (defaults to entry point)."
+    hexdump_len:
+      type: integer
+      minimum: 16
+      maximum: 4096
+      default: 256
+      description: "Number of bytes to include in the Hex+ASCII dump preview (default 256, max 4096)."

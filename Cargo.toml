@@ -1,0 +1,29 @@
+[package]
+name = "edgetools-revkit2-rs"
+version = "0.2.0"
+edition = "2021"
+description = "High-performance, zero-dependency, auditable, progress-streaming Rust binary triage & RE/CTF static analysis engine for EdgeAgentsTools"
+license = "MIT"
+
+[lib]
+name = "edgetools_revkit2_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "edgetools-revkit2-rs"
+path = "src/main.rs"
+
+[[bin]]
+name = "edgetools-revkit2-gui"
+path = "src/bin/gui.rs"
+
+[dependencies]
+# Zero external dependencies: 100% pure Rust stdlib for ultra-fast builds,
+# minimal static binary footprint, <25MB RSS, and a fully auditable supply chain.
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
