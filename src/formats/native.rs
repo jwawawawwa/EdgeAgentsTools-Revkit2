@@ -1822,6 +1822,7 @@ fn parse_pe_rich<Pe: ImageNtHeaders>(data: &[u8]) -> Option<NativeRichInfo> {
                 let iat_rva = desc.first_thunk.get(le);
                 let lookup_rva = if ilt_rva != 0 { ilt_rva } else { iat_rva };
 
+                let before_len = raw_imports.len();
                 if let Ok(mut thunks) = import_table.thunks(lookup_rva) {
                     let mut idx = 0u64;
                     while let Ok(Some(thunk)) = thunks.next::<Pe>() {
@@ -1854,7 +1855,8 @@ fn parse_pe_rich<Pe: ImageNtHeaders>(data: &[u8]) -> Option<NativeRichInfo> {
                         }
                         idx += 1;
                     }
-                } else {
+                }
+                if raw_imports.len() == before_len && lookup_rva != 0 {
                     collect_cross_section_thunks(&library, lookup_rva, iat_rva, &mut raw_imports);
                 }
             }
@@ -1882,6 +1884,7 @@ fn parse_pe_rich<Pe: ImageNtHeaders>(data: &[u8]) -> Option<NativeRichInfo> {
                     .unwrap_or_default();
                 let int_rva = desc.import_name_table_rva.get(le);
                 let iat_rva = desc.import_address_table_rva.get(le);
+                let before_len = raw_imports.len();
                 if let Ok(mut thunks) = delay_table.thunks(int_rva) {
                     let mut idx = 0u64;
                     while let Ok(Some(thunk)) = thunks.next::<Pe>() {
@@ -1912,7 +1915,8 @@ fn parse_pe_rich<Pe: ImageNtHeaders>(data: &[u8]) -> Option<NativeRichInfo> {
                         }
                         idx += 1;
                     }
-                } else {
+                }
+                if raw_imports.len() == before_len && int_rva != 0 {
                     collect_cross_section_thunks(&library, int_rva, iat_rva, &mut raw_imports);
                 }
             }
