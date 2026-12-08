@@ -1,6 +1,8 @@
 //! Binary format dispatcher and shared metadata models.
 
+pub mod axml;
 pub mod classfile;
+pub mod dex;
 pub mod elf;
 pub mod native;
 pub mod pe;
