@@ -13,10 +13,6 @@ path = "src/lib.rs"
 name = "edgetools-revkit2-rs"
 path = "src/main.rs"
 
-[[bin]]
-name = "edgetools-revkit2-gui"
-path = "src/bin/gui.rs"
-
 [dependencies]
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "intel"] }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
