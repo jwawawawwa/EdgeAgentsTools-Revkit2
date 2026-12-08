@@ -405,12 +405,18 @@ fn try_extract_jar_class_for_target(
 ) -> Option<crate::formats::classfile::ClassRichInfo> {
     let clean = target.trim().replace('\\', "/");
     let before_paren = clean.split('(').next().unwrap_or(&clean);
-    let prefix = if before_paren.contains('/') {
-        before_paren.rsplit_once('/').map(|(c, _)| c.to_string())
-    } else if before_paren.contains('.') {
-        before_paren
-            .rsplit_once('.')
-            .map(|(c, _)| c.replace('.', "/"))
+    let prefix = if let Some((cls, _)) = before_paren.rsplit_once('.') {
+        if cls.is_empty() {
+            None
+        } else {
+            Some(cls.replace('.', "/"))
+        }
+    } else if let Some((cls, _)) = before_paren.rsplit_once('/') {
+        if cls.is_empty() {
+            None
+        } else {
+            Some(cls.to_string())
+        }
     } else {
         None
     }?;
