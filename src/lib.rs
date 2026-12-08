@@ -3,6 +3,7 @@
 pub mod carve;
 pub mod crypto;
 pub mod disasm;
+pub mod engine;
 pub mod entropy;
 pub mod fingerprint;
 pub mod formats;
