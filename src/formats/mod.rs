@@ -1,9 +1,11 @@
 //! Binary format dispatcher and shared metadata models.
 
+pub mod classfile;
 pub mod elf;
 pub mod native;
 pub mod pe;
 pub mod pyc;
+pub mod pyinstaller;
 pub mod wasm;
 pub mod zip;
 
