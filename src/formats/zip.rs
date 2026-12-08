@@ -259,7 +259,7 @@ fn apply_zip64_extra(
         }
         if header_id == 0x0001 {
             let mut zpos = data_start;
-            if *uncomp_size == ZIP64_SENTINEL_U32 {
+            if *uncomp_size == ZIP64_SENTINEL_U32 && zpos + 8 <= data_end {
                 if let Some(v) = u64_le(extra, zpos) {
                     *uncomp_size = v;
                     zpos += 8;
@@ -320,7 +320,7 @@ pub fn read_zip_directory_streaming<R: Read + Seek>(
         let mut loc = [0u8; 20];
         if reader.read_exact(&mut loc).is_ok() && &loc[0..4] == b"PK\x06\x07" {
             if let Some(z64_off) = u64_le(&loc, 8) {
-                if z64_off + 56 <= file_len {
+                if z64_off.checked_add(56).is_some_and(|end| end <= file_len) {
                     reader
                         .seek(SeekFrom::Start(z64_off))
                         .map_err(|e| format!("failed seeking ZIP64 EOCD: {}", e))?;
@@ -359,7 +359,7 @@ pub fn read_zip_directory_streaming<R: Read + Seek>(
         .read_exact(&mut cd_buf)
         .map_err(|e| format!("failed reading ZIP central directory: {}", e))?;
 
-    let capped_entries = (total_entries as usize).min(MAX_STREAMING_ZIP_ENTRIES);
+    let capped_entries = total_entries.min(MAX_STREAMING_ZIP_ENTRIES as u64) as usize;
     let mut out = Vec::with_capacity(capped_entries.min(512));
     let mut pos = 0usize;
 

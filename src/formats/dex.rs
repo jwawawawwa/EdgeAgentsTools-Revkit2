@@ -9,6 +9,8 @@ const MAX_DEX_TABLE_ENTRIES: usize = 200_000;
 const MAX_DEX_CLASSES: usize = 32_768;
 const MAX_DEX_CLASS_ITEMS: usize = 65_536;
 const MAX_DEX_CODE_INSNS: usize = 65_536;
+const MAX_SINGLE_STRING_BYTES: usize = 64 * 1024;
+const MAX_TOTAL_STRING_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct DexMethodRef {
@@ -305,7 +307,16 @@ pub fn parse_dex_rich(data: &[u8], app_package_hint: Option<&str>) -> Option<Dex
 
     // 1. Parse string_ids
     let mut strings = Vec::with_capacity(string_ids_size.min(4096));
+    let mut total_string_bytes = 0usize;
+    let mut warned_single_cap = false;
     for i in 0..string_ids_size {
+        if total_string_bytes >= MAX_TOTAL_STRING_BYTES {
+            warnings.push(format!(
+                "DEX string pool decoded byte budget ({} bytes) exceeded; truncating at string {}",
+                MAX_TOTAL_STRING_BYTES, i
+            ));
+            break;
+        }
         let Some(entry_off) = i.checked_mul(4).and_then(|d| string_ids_off.checked_add(d)) else {
             break;
         };
@@ -318,12 +329,26 @@ pub fn parse_dex_rich(data: &[u8], app_package_hint: Option<&str>) -> Option<Dex
             strings.push(String::new());
             continue;
         }
-        let nul_rel = data[cur..].iter().position(|&b| b == 0);
-        let end = match nul_rel {
-            Some(rel) => cur + rel,
-            None => data.len(),
+        let remaining_budget = MAX_TOTAL_STRING_BYTES.saturating_sub(total_string_bytes);
+        let max_scan = MAX_SINGLE_STRING_BYTES.min(remaining_budget);
+        let scan_end = cur.saturating_add(max_scan).min(data.len());
+        let window = &data[cur..scan_end];
+        let raw_slice = match window.iter().position(|&b| b == 0) {
+            Some(rel) => &window[..rel],
+            None => {
+                if window.len() == MAX_SINGLE_STRING_BYTES && !warned_single_cap {
+                    warnings.push(format!(
+                        "DEX string exceeded single-string cap ({} bytes) and was truncated",
+                        MAX_SINGLE_STRING_BYTES
+                    ));
+                    warned_single_cap = true;
+                }
+                window
+            }
         };
-        strings.push(decode_mutf8(&data[cur..end]));
+        let decoded = decode_mutf8(raw_slice);
+        total_string_bytes = total_string_bytes.saturating_add(decoded.len());
+        strings.push(decoded);
     }
 
     // 2. Parse type_ids
@@ -484,65 +509,72 @@ pub fn parse_dex_rich(data: &[u8], app_package_hint: Option<&str>) -> Option<Dex
                 read_uleb128(data, &mut cur),
                 read_uleb128(data, &mut cur),
             ) {
-                let mut ok = true;
-                // Skip static_fields + instance_fields (2 ULEB128 per field)
-                let total_fields = (sf_cnt as usize)
-                    .saturating_add(if_cnt as usize)
-                    .min(MAX_DEX_CLASS_ITEMS);
-                for _ in 0..total_fields {
-                    if read_uleb128(data, &mut cur).is_none()
-                        || read_uleb128(data, &mut cur).is_none()
-                    {
-                        ok = false;
-                        break;
-                    }
-                }
-
-                if ok {
-                    for method_count in [dm_cnt, vm_cnt] {
-                        let mut method_idx = 0u32;
-                        let count = (method_count as usize).min(MAX_DEX_CLASS_ITEMS);
-                        for _ in 0..count {
-                            let (Some(diff), Some(flags), Some(code_off)) = (
-                                read_uleb128(data, &mut cur),
-                                read_uleb128(data, &mut cur),
-                                read_uleb128(data, &mut cur),
-                            ) else {
-                                ok = false;
-                                break;
-                            };
-                            method_idx = method_idx.saturating_add(diff);
-                            let (m_cls, m_name, m_proto) = method_parts
-                                .get(method_idx as usize)
-                                .cloned()
-                                .unwrap_or_else(|| {
-                                    (
-                                        class_name.clone(),
-                                        format!("method#{}", method_idx),
-                                        "() -> ?".to_string(),
-                                    )
-                                });
-                            let is_native = (flags & ACC_NATIVE) != 0;
-                            let m_ref = DexMethodRef {
-                                class_name: m_cls,
-                                name: m_name,
-                                proto: m_proto,
-                                access_flags: flags,
-                                is_native,
-                                code_off,
-                            };
-                            if is_native {
-                                native_methods.push(m_ref.clone());
-                            }
-                            class_methods.push(m_ref);
-                        }
-                        if !ok {
+                let total_fields = (sf_cnt as usize).saturating_add(if_cnt as usize);
+                if total_fields > MAX_DEX_CLASS_ITEMS
+                    || (dm_cnt as usize) > MAX_DEX_CLASS_ITEMS
+                    || (vm_cnt as usize) > MAX_DEX_CLASS_ITEMS
+                {
+                    warnings.push(format!(
+                        "DEX class_data_item counts exceed safety cap ({}) for '{}'; aborting class methods",
+                        MAX_DEX_CLASS_ITEMS, class_name
+                    ));
+                } else {
+                    let mut ok = true;
+                    // Skip static_fields + instance_fields (2 ULEB128 per field)
+                    for _ in 0..total_fields {
+                        if read_uleb128(data, &mut cur).is_none()
+                            || read_uleb128(data, &mut cur).is_none()
+                        {
+                            ok = false;
                             break;
                         }
                     }
-                }
-                if !ok {
-                    warnings.push(format!("Truncated class_data_item for '{}'", class_name));
+
+                    if ok {
+                        for method_count in [dm_cnt, vm_cnt] {
+                            let mut method_idx = 0u32;
+                            for _ in 0..(method_count as usize) {
+                                let (Some(diff), Some(flags), Some(code_off)) = (
+                                    read_uleb128(data, &mut cur),
+                                    read_uleb128(data, &mut cur),
+                                    read_uleb128(data, &mut cur),
+                                ) else {
+                                    ok = false;
+                                    break;
+                                };
+                                method_idx = method_idx.saturating_add(diff);
+                                let (m_cls, m_name, m_proto) = method_parts
+                                    .get(method_idx as usize)
+                                    .cloned()
+                                    .unwrap_or_else(|| {
+                                        (
+                                            class_name.clone(),
+                                            format!("method#{}", method_idx),
+                                            "() -> ?".to_string(),
+                                        )
+                                    });
+                                let is_native = (flags & ACC_NATIVE) != 0;
+                                let m_ref = DexMethodRef {
+                                    class_name: m_cls,
+                                    name: m_name,
+                                    proto: m_proto,
+                                    access_flags: flags,
+                                    is_native,
+                                    code_off,
+                                };
+                                if is_native {
+                                    native_methods.push(m_ref.clone());
+                                }
+                                class_methods.push(m_ref);
+                            }
+                            if !ok {
+                                break;
+                            }
+                        }
+                    }
+                    if !ok {
+                        warnings.push(format!("Truncated class_data_item for '{}'", class_name));
+                    }
                 }
             } else {
                 warnings.push(format!("Truncated class_data_item header for '{}'", class_name));

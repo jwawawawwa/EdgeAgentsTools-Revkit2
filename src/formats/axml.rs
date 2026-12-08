@@ -22,6 +22,8 @@ const NO_INDEX: u32 = 0xFFFF_FFFF;
 const MAX_AXML_STRINGS: usize = 200_000;
 const MAX_AXML_CHUNKS: usize = 200_000;
 const MAX_AXML_ATTRS: usize = 1024;
+const MAX_SINGLE_STRING_BYTES: usize = 64 * 1024;
+const MAX_TOTAL_STRING_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default)]
 pub struct AxmlManifest {
@@ -112,9 +114,18 @@ fn parse_string_pool(chunk: &[u8], warnings: &mut Vec<String>) -> Vec<String> {
     }
 
     let is_utf8 = (flags & UTF8_FLAG) != 0;
-    let mut out = Vec::with_capacity(readable_count);
+    let mut out = Vec::with_capacity(readable_count.min(4096));
+    let mut total_string_bytes = 0usize;
+    let mut warned_single_cap = false;
 
     for i in 0..readable_count {
+        if total_string_bytes >= MAX_TOTAL_STRING_BYTES {
+            warnings.push(format!(
+                "AXML string pool decoded byte budget ({} bytes) exceeded; truncating at string {}",
+                MAX_TOTAL_STRING_BYTES, i
+            ));
+            break;
+        }
         let Some(off_pos) = header_size.checked_add(i * 4) else {
             break;
         };
@@ -141,14 +152,43 @@ fn parse_string_pool(chunk: &[u8], warnings: &mut Vec<String>) -> Vec<String> {
                 out.push(String::new());
                 continue;
             };
-            let end = pos.saturating_add(byte_len).min(chunk.len());
-            out.push(String::from_utf8_lossy(&chunk[pos..end]).into_owned());
+            let remaining_budget = MAX_TOTAL_STRING_BYTES.saturating_sub(total_string_bytes);
+            let max_bytes = MAX_SINGLE_STRING_BYTES.min(remaining_budget);
+            if byte_len > MAX_SINGLE_STRING_BYTES && !warned_single_cap {
+                warnings.push(format!(
+                    "AXML string exceeded single-string cap ({} bytes) and was truncated",
+                    MAX_SINGLE_STRING_BYTES
+                ));
+                warned_single_cap = true;
+            }
+            let end = pos
+                .saturating_add(byte_len.min(max_bytes))
+                .min(chunk.len());
+            let decoded = String::from_utf8_lossy(&chunk[pos..end]).into_owned();
+            total_string_bytes = total_string_bytes.saturating_add(decoded.len());
+            out.push(decoded);
         } else {
             let Some(char_len) = read_axml_utf16_len(chunk, &mut pos) else {
                 out.push(String::new());
                 continue;
             };
-            let max_units = (chunk.len().saturating_sub(pos)) / 2;
+            let remaining_budget = MAX_TOTAL_STRING_BYTES.saturating_sub(total_string_bytes);
+            if char_len > 0 && remaining_budget < 2 {
+                warnings.push(format!(
+                    "AXML string pool decoded byte budget ({} bytes) exceeded; truncating at string {}",
+                    MAX_TOTAL_STRING_BYTES, i
+                ));
+                break;
+            }
+            let max_units_budget = (MAX_SINGLE_STRING_BYTES / 2).min(remaining_budget / 2);
+            if char_len > (MAX_SINGLE_STRING_BYTES / 2) && !warned_single_cap {
+                warnings.push(format!(
+                    "AXML string exceeded single-string cap ({} bytes) and was truncated",
+                    MAX_SINGLE_STRING_BYTES
+                ));
+                warned_single_cap = true;
+            }
+            let max_units = ((chunk.len().saturating_sub(pos)) / 2).min(max_units_budget);
             let count = char_len.min(max_units);
             let mut units = Vec::with_capacity(count);
             for _ in 0..count {
@@ -158,7 +198,9 @@ fn parse_string_pool(chunk: &[u8], warnings: &mut Vec<String>) -> Vec<String> {
                 units.push(u);
                 pos += 2;
             }
-            out.push(String::from_utf16_lossy(&units));
+            let decoded = String::from_utf16_lossy(&units);
+            total_string_bytes = total_string_bytes.saturating_add(decoded.len());
+            out.push(decoded);
         }
     }
 
@@ -189,6 +231,7 @@ fn res_id_to_attr_name(res_id: u32) -> Option<&'static str> {
         0x0101_0003 => Some("name"),
         0x0101_000f => Some("debuggable"),
         0x0101_0010 => Some("exported"),
+        0x0101_0202 => Some("targetActivity"),
         0x0101_020c => Some("minSdkVersion"),
         0x0101_021b => Some("versionCode"),
         0x0101_021c => Some("versionName"),

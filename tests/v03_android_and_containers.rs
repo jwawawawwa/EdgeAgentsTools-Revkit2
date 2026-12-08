@@ -1084,3 +1084,168 @@ SHA-256-Digest: deadbeef\r\n";
         );
     }
 }
+
+#[test]
+fn test_dex_and_axml_string_aliasing_budget_guard() {
+    // 1. DEX aliased string_ids amplification (5000 * 4096 = 20 MiB > 16 MiB budget)
+    let alias_count = 5000usize;
+    let header_size = 112usize;
+    let string_ids_off = header_size;
+    let class_defs_off = string_ids_off + alias_count * 4;
+    let str_data_off = class_defs_off;
+    let mut dex = vec![0u8; str_data_off];
+    let payload_off = dex.len() as u32;
+    write_uleb128(&mut dex, 4096);
+    dex.extend(std::iter::repeat(b'A').take(4096));
+    dex.push(0);
+
+    // Also test oversized class_data_item field count abort warning
+    let bad_cdata_off = dex.len() as u32;
+    write_uleb128(&mut dex, 100_000); // sf_cnt > MAX_DEX_CLASS_ITEMS
+    write_uleb128(&mut dex, 0);
+    write_uleb128(&mut dex, 0);
+    write_uleb128(&mut dex, 0);
+
+    let class_defs_off = dex.len();
+    dex.resize(class_defs_off + 32, 0);
+    dex[class_defs_off + 8..class_defs_off + 12].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    dex[class_defs_off + 24..class_defs_off + 28].copy_from_slice(&bad_cdata_off.to_le_bytes());
+
+    let file_size = dex.len() as u32;
+    dex[0..8].copy_from_slice(b"dex\n035\0");
+    dex[0x20..0x24].copy_from_slice(&file_size.to_le_bytes());
+    dex[0x24..0x28].copy_from_slice(&(header_size as u32).to_le_bytes());
+    dex[0x28..0x2c].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+    dex[0x38..0x3c].copy_from_slice(&(alias_count as u32).to_le_bytes());
+    dex[0x3c..0x40].copy_from_slice(&(string_ids_off as u32).to_le_bytes());
+    dex[0x60..0x64].copy_from_slice(&1u32.to_le_bytes());
+    dex[0x64..0x68].copy_from_slice(&(class_defs_off as u32).to_le_bytes());
+    for i in 0..alias_count {
+        let p = string_ids_off + i * 4;
+        dex[p..p + 4].copy_from_slice(&payload_off.to_le_bytes());
+    }
+
+    let dex_info = parse_dex_rich(&dex, None).expect("aliased DEX must parse gracefully");
+    assert!(
+        dex_info.strings.len() < alias_count,
+        "aliased DEX string pool must truncate at 16 MiB budget: len={}",
+        dex_info.strings.len()
+    );
+    let total_dex_bytes: usize = dex_info.strings.iter().map(String::len).sum();
+    assert!(total_dex_bytes <= 16 * 1024 * 1024);
+    assert!(
+        dex_info.warnings.iter().any(|w| w.contains("budget")),
+        "expected budget warning in {:?}",
+        dex_info.warnings
+    );
+    assert!(
+        dex_info
+            .warnings
+            .iter()
+            .any(|w| w.contains("class_data_item counts exceed safety cap")),
+        "expected class_data_item cap warning in {:?}",
+        dex_info.warnings
+    );
+
+    // 2. AXML aliased UTF-8 string pool amplification (5000 * 4096 = 20 MiB > 16 MiB budget)
+    let axml_header_size = 28u16;
+    let strings_start = (axml_header_size as usize) + alias_count * 4;
+    let mut str_blob = Vec::new();
+    encode_axml_utf8_len(&mut str_blob, 4096);
+    encode_axml_utf8_len(&mut str_blob, 4096);
+    str_blob.extend(std::iter::repeat(b'B').take(4096));
+    str_blob.push(0);
+    while str_blob.len() % 4 != 0 {
+        str_blob.push(0);
+    }
+    let pool_size = strings_start + str_blob.len();
+    let mut pool = Vec::with_capacity(pool_size);
+    pool.extend_from_slice(&0x0001u16.to_le_bytes());
+    pool.extend_from_slice(&axml_header_size.to_le_bytes());
+    pool.extend_from_slice(&(pool_size as u32).to_le_bytes());
+    pool.extend_from_slice(&(alias_count as u32).to_le_bytes());
+    pool.extend_from_slice(&0u32.to_le_bytes());
+    pool.extend_from_slice(&0x0100u32.to_le_bytes()); // UTF8_FLAG
+    pool.extend_from_slice(&(strings_start as u32).to_le_bytes());
+    pool.extend_from_slice(&0u32.to_le_bytes());
+    for _ in 0..alias_count {
+        pool.extend_from_slice(&0u32.to_le_bytes());
+    }
+    pool.extend_from_slice(&str_blob);
+    let axml_doc = wrap_axml_document(&pool);
+
+    let axml_res = parse_axml(&axml_doc).expect("aliased AXML must parse gracefully");
+    assert!(
+        axml_res.warnings.iter().any(|w| w.contains("budget")),
+        "expected AXML string budget warning in {:?}",
+        axml_res.warnings
+    );
+}
+
+#[test]
+fn test_zip64_locator_overflow_and_truncated_extra_guard() {
+    // 1. ZIP64 locator with z64_off = u64::MAX - 10 must not overflow or panic
+    let mut overflow_zip = Vec::new();
+    // 20-byte ZIP64 EOCD Locator right before EOCD
+    overflow_zip.extend_from_slice(b"PK\x06\x07");
+    overflow_zip.extend_from_slice(&0u32.to_le_bytes());
+    overflow_zip.extend_from_slice(&(u64::MAX - 10).to_le_bytes());
+    overflow_zip.extend_from_slice(&1u32.to_le_bytes());
+    // 22-byte EOCD with sentinel 0xFFFF / 0xFFFF_FFFF
+    overflow_zip.extend_from_slice(b"PK\x05\x06");
+    overflow_zip.extend_from_slice(&0u16.to_le_bytes());
+    overflow_zip.extend_from_slice(&0u16.to_le_bytes());
+    overflow_zip.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    overflow_zip.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    overflow_zip.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    overflow_zip.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    overflow_zip.extend_from_slice(&0u16.to_le_bytes());
+
+    let mut cur1 = Cursor::new(overflow_zip.as_slice());
+    let res1 = read_zip_directory_streaming(&mut cur1, overflow_zip.len() as u64);
+    assert!(
+        res1.is_err(),
+        "overflowing ZIP64 locator + sentinel CD offset must fail cleanly"
+    );
+
+    // 2. Truncated ZIP64 extra field (header_id=0x0001, data_len=4) with sentinel uncomp_size
+    let mut trunc_zip = Vec::new();
+    let cd_off = trunc_zip.len() as u32;
+    let name = b"short.bin";
+    let extra = [0x01u8, 0x00, 0x04, 0x00, 0x11, 0x22, 0x33, 0x44]; // only 4 bytes, not 8!
+    trunc_zip.extend_from_slice(b"PK\x01\x02");
+    trunc_zip.extend_from_slice(&20u16.to_le_bytes());
+    trunc_zip.extend_from_slice(&20u16.to_le_bytes());
+    trunc_zip.extend_from_slice(&0u16.to_le_bytes());
+    trunc_zip.extend_from_slice(&0u16.to_le_bytes());
+    trunc_zip.extend_from_slice(&0u16.to_le_bytes());
+    trunc_zip.extend_from_slice(&0u16.to_le_bytes());
+    trunc_zip.extend_from_slice(&0u32.to_le_bytes());
+    trunc_zip.extend_from_slice(&10u32.to_le_bytes()); // compressed_size
+    trunc_zip.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // sentinel uncompressed_size
+    trunc_zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    trunc_zip.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+    trunc_zip.extend_from_slice(&0u16.to_le_bytes());
+    trunc_zip.extend_from_slice(&0u16.to_le_bytes());
+    trunc_zip.extend_from_slice(&0u16.to_le_bytes());
+    trunc_zip.extend_from_slice(&0u32.to_le_bytes());
+    trunc_zip.extend_from_slice(&0u32.to_le_bytes());
+    trunc_zip.extend_from_slice(name);
+    trunc_zip.extend_from_slice(&extra);
+    let cd_size = (trunc_zip.len() as u32) - cd_off;
+
+    trunc_zip.extend_from_slice(b"PK\x05\x06");
+    trunc_zip.extend_from_slice(&0u16.to_le_bytes());
+    trunc_zip.extend_from_slice(&0u16.to_le_bytes());
+    trunc_zip.extend_from_slice(&1u16.to_le_bytes());
+    trunc_zip.extend_from_slice(&1u16.to_le_bytes());
+    trunc_zip.extend_from_slice(&cd_size.to_le_bytes());
+    trunc_zip.extend_from_slice(&cd_off.to_le_bytes());
+    trunc_zip.extend_from_slice(&0u16.to_le_bytes());
+
+    let mut cur2 = Cursor::new(trunc_zip.as_slice());
+    let entries2 = read_zip_directory_streaming(&mut cur2, trunc_zip.len() as u64)
+        .expect("truncated ZIP64 extra field must not panic");
+    assert_eq!(entries2.len(), 1);
+    assert_eq!(entries2[0].uncompressed_size, 0xFFFF_FFFF);
+}
