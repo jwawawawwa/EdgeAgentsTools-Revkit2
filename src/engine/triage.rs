@@ -45,7 +45,7 @@ use crate::progress::ProgressReporter;
 use crate::sha256::{sha256_hex, Sha256};
 
 const MAX_STRING_PREVIEW: usize = 140;
-const MAX_TRIAGE_STRINGS: usize = 16;
+const MAX_TRIAGE_STRINGS: usize = 12;
 const MAX_TRIAGE_CRYPTO: usize = 24;
 const MAX_PY_COLLECT_CODES: usize = 512;
 
@@ -554,6 +554,8 @@ pub(crate) fn is_compiler_boilerplate_path(raw: &str) -> bool {
     const PATTERNS: &[&str] = &[
         "msys64",
         "msys32",
+        "/crossdev/",
+        "winpthreads",
         "mingw-w64",
         "mingw64",
         "mingw32",
@@ -1633,10 +1635,12 @@ fn build_capabilities_json(imports: &[RichImport]) -> JsonValue {
             .or_default()
             .insert(label);
 
-        if matches!(
-            imp.category.as_str(),
-            "anti_debug" | "process_mem" | "network" | "crypto" | "dynamic_load"
-        ) {
+        if !imp.likely_crt
+            && matches!(
+                imp.category.as_str(),
+                "anti_debug" | "process_mem" | "network" | "crypto" | "dynamic_load"
+            )
+        {
             notable.push(imp);
         }
     }

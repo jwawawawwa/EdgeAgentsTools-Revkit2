@@ -2,9 +2,9 @@ apiVersion: edgetools.io/v1alpha1
 kind: ToolManifest
 metadata:
   id: edgetools-revkit2-rs
-  version: "0.2.0"
-  title: "RevKit2 Rust Binary Triage & RE Engine"
-  summary: "Zero-dependency, offline static binary analysis and RE/CTF triage for ELF, PE, WASM, PYC, ZIP/APK/JAR, and raw binaries with fingerprinting, anti-debug profiling, XOR/Base64/Hex/flag hunting, carving hints, entry-point disassembly, hexdump, 10-stage NDJSON progress, and deterministic audit trails."
+  version: "0.3.0"
+  title: "RevKit2 Multi-Format Agent-First Static Analysis Engine"
+  summary: "Zero-dependency, pure-fact static reverse-engineering engine for PE/ELF/Mach-O/WASM, Python (.pyc/PyInstaller), Java (.class/.jar), and Android (.apk/AXML/.dex/.so). Provides 5 bounded actions (triage, disasm, xrefs, query, bytes), up to 3-hop nested member recursion, one-shot inline main disassembly, section-aware smart strings, deterministic compact JSON stdout (<=16KB), and lazy artifact output."
   channel: official-open-source
   license: MIT
   repository: https://github.com/jwawawawwa/EdgeAgentsTools
@@ -15,7 +15,7 @@ runtime:
   entrypoint:
     - /usr/local/bin/edgetools-revkit2-rs
 caching:
-  ttlSeconds: 3600
+  ttlSeconds: 86400
 permissions:
   network:
     mode: none
@@ -26,39 +26,135 @@ permissions:
   filesystem:
     readOnlyRoot: true
     workspaceMount: /workspace
-  resources:
-    cpuMillicores: 500
-    memoryMB: 128
-    timeoutSeconds: 60
+resources:
+  cpuMillicores: 500
+  memoryMB: 192
+  timeoutSeconds: 20
 inputSchema:
   type: object
-  required:
-    - input_file
   properties:
+    action:
+      type: string
+      enum:
+        - triage
+        - disasm
+        - xrefs
+        - query
+        - bytes
+      default: triage
+      description: "Analysis action to execute (default: triage)."
+    kind:
+      type: string
+      enum:
+        - strings
+        - functions
+        - imports
+        - crypto
+        - members
+      description: "Sub-view for action=query (default: strings)."
     input_file:
       type: string
-      minLength: 1
-      description: "Read-only staged binary path inside container (e.g. /inputs/sample.exe)."
+      description: "Optional staged input path; omit to auto-select single file mounted in EDGETOOLS_INPUT_DIR (/inputs)."
+    member:
+      type: string
+      description: "Optional nested container member path (1..3 '::'-delimited hops, e.g. 'classes.dex' or 'outer.zip::pyi:main')."
+    target:
+      type: string
+      description: "Target for disasm/xrefs/bytes: 'va:0x..', 'rva:0x..', 'off:0x..', symbol name, or string substring."
     output_dir:
       type: string
-      description: "Container output artifact directory (use /outputs to publish downloadable report.json & audit.json)."
+      description: "Optional artifact directory (defaults to EDGETOOLS_OUTPUT_DIR when mounted)."
+    include_main_disasm:
+      type: boolean
+      default: true
+      description: "Include bounded inline mainDisasm preview during triage."
+    detail_level:
+      type: string
+      enum:
+        - compact
+        - standard
+      default: compact
+      description: "Triage verbosity level (compact or standard)."
+    filter:
+      type: string
+      enum:
+        - user
+        - named
+        - native
+        - all
+      default: user
+      description: "Symbol filter for query(kind=functions)."
+    query:
+      type: string
+      description: "Substring filter for query actions."
+    section:
+      type: string
+      description: "Section filter for query(kind=strings)."
+    tags:
+      type: array
+      items:
+        type: string
+      description: "String tag filter list for query(kind=strings)."
+    category:
+      type: string
+      description: "Category filter for query(kind=imports) or crypto."
+    library:
+      type: string
+      description: "Library name filter for query(kind=imports)."
+    include_crt:
+      type: boolean
+      default: false
+      description: "Include CRT boilerplate imports/symbols in query output."
+    include_code_sections:
+      type: boolean
+      default: false
+      description: "Include executable code sections when scanning strings."
+    annotate_xrefs:
+      type: boolean
+      default: true
+      description: "Annotate extracted strings and disassembly lines with cross-references."
+    enable_xor_scan:
+      type: boolean
+      description: "Override single-byte XOR hidden-string scanning."
+    min_len:
+      type: integer
+      minimum: 1
+      default: 4
+      description: "Minimum string length to extract (default: 4)."
+    min_array_bytes:
+      type: integer
+      minimum: 1
+      default: 16
+      description: "Minimum byte-array length for crypto/table scanning (default: 16)."
+    limit:
+      type: integer
+      minimum: 1
+      maximum: 200
+      default: 50
+      description: "Maximum items returned per query page (1..200, default: 50)."
+    offset:
+      type: integer
+      minimum: 0
+      default: 0
+      description: "Pagination item offset (default: 0)."
+    max_insns:
+      type: integer
+      minimum: 1
+      maximum: 300
+      default: 80
+      description: "Maximum instructions for disasm action (1..300, default: 80)."
+    length:
+      type: integer
+      minimum: 16
+      maximum: 4096
+      default: 128
+      description: "Byte window size for bytes action (16..4096, default: 128)."
+    transform:
+      type: string
+      description: "Decode transform for bytes action: raw, xor:0xNN, u32_le, u32_be, base64, or utf16le."
     max_input_bytes:
       type: integer
       minimum: 1
       maximum: 67108864
       default: 67108864
-      description: "Maximum input file size in bytes (default 64 MiB)."
-    enable_xor_scan:
-      type: boolean
-      default: true
-      description: "Enable fast single-byte XOR hidden-string/flag scanning."
-    hexdump_offset:
-      type: integer
-      minimum: 0
-      description: "Optional file offset for interactive Hex+ASCII inspection (defaults to entry point)."
-    hexdump_len:
-      type: integer
-      minimum: 16
-      maximum: 4096
-      default: 256
-      description: "Number of bytes to include in the Hex+ASCII dump preview (default 256, max 4096)."
+      description: "Maximum input file size in bytes (default: 64 MiB)."

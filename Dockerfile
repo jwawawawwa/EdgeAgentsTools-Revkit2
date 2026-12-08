@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1
-# Multi-stage static musl build for EdgeAgentsTools v1.1.4 (~400KB scratch OCI image)
+# Multi-stage static musl build for EdgeAgentsTools (ultra-minimal scratch OCI image)
 FROM rust:1.86-alpine AS builder
 RUN apk add --no-cache musl-dev
 WORKDIR /src
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 RUN cargo build --release --bin edgetools-revkit2-rs \
  && strip target/release/edgetools-revkit2-rs
