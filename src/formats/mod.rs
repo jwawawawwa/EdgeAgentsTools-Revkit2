@@ -1,6 +1,7 @@
 //! Binary format dispatcher and shared metadata models.
 
 pub mod elf;
+pub mod native;
 pub mod pe;
 pub mod pyc;
 pub mod wasm;
