@@ -1,51 +1,12 @@
 # EdgeAgentsTools-Revkit2 (`edgetools-revkit2-rs` v0.3.0)
 
-专为 **[EdgeAgentsTools](https://github.com/jwawawawwa/EdgeAgentsTools)** 零信任边缘沙箱平台打造的 **Agent-First 多格式静态二进制分析引擎**。
+专为 **[EdgeAgentsTools](https://github.com/jwawawawwa/EdgeAgentsTools)** 打造的 **Agent-First 多格式静态二进制分析引擎**。
 
-本仓库严格遵循**极简交付原则**：仅包含给 EdgeAgentsTools 平台运行的纯 Rust Headless 引擎源码、契约清单与 `FROM scratch` 构建脚本（不含 GUI 或冗余开发文档；独立本地 Web GUI 工作台已作为可选附件单独发布在 [GitHub Releases](https://github.com/jwawawawwa/EdgeAgentsTools-Revkit2/releases)）。
-
----
-
-## 1. EdgeAgentsTools 平台框架与极简交付原则
-
-**EdgeAgentsTools** 是一个面向外部 AI Agent 的零信任工具调度与边缘算力平台，由三层组成：
-
-```mermaid
-flowchart TB
-    subgraph Client["外部 AI Agent 层"]
-        A["Claude / Cursor / MCP / MQP v1 Client"]
-    end
-
-    subgraph CP["EdgeAgentsTools Control Plane (Go)"]
-        Auth["认证与原子积分账本<br/>(预扣 / 实结 / 0 积分缓存)"]
-        Reg["不可变 OCI @sha256 契约注册表<br/>(tool-manifest.yaml)"]
-        Blob["零信任内容寻址 Blob / Artifact 仓<br/>(SHA-256 去重)"]
-        Hub["EventHub / SSE 实时进度 + 长轮询调度"]
-    end
-
-    subgraph Edge["EdgeNode 边缘执行节点 (NAT 穿透 · 2GB RAM 热池)"]
-        SB["Zero-Trust OCI Sandbox (FROM scratch)<br/>USER 65532:65532 · --read-only · --network=none<br/>仅含单二进制 /usr/local/bin/edgetools-revkit2-rs (~1.1MB)"]
-    end
-
-    A -->|"MCP Streamable HTTP / MQP v1 (:8443/udp)"| Auth
-    Auth --> Reg
-    A -->|"上传待分析样本"| Blob
-    Reg --> Hub
-    Hub -->|"下发任务 + 挂载 /inputs (RO) & /outputs (RW)"| SB
-    SB -->|"stdout: 紧凑确定性 JSON <=16KB"| Hub
-    SB -->|"stderr: NDJSON percent + message"| Hub
-    SB -->|"artifact_out: /outputs 扁平文件"| Blob
-    Hub -->|"SSE 进度 + 结果 + resource_link"| A
-```
-
-### 提交到平台的“最简交付”机制
-向 EdgeAgentsTools 平台发布工具时，**绝不上传完整 Git 仓库、源码或 GUI**，平台只需要两样最小产物：
-1. **单文件 `FROM scratch` OCI 镜像（固定 `@sha256` 摘要）**：由本仓 [Dockerfile](Dockerfile) 多阶段静态编译，最终镜像里**只有 1 个 ~1.1 MB 的静态可执行文件** `/usr/local/bin/edgetools-revkit2-rs`——无操作系统、无 Shell、无 `.git`、无源码、无测试、无 GUI，以非 Root `65532:65532` + 只读根文件系统 + 断网运行。
-2. **契约声明文件 [tool-manifest.yaml](tool-manifest.yaml)**：声明 `cli-json` 协议、资源配额（`500m CPU / 192 MB RAM / 20s`）、缓存策略（`ttlSeconds: 86400`）与 5-Action `inputSchema`。
+本仓库仅包含纯 Rust Headless 引擎源码、契约清单与 `FROM scratch` 构建脚本（独立本地 Web GUI 工作台已作为可选附件单独发布在 [GitHub Releases](https://github.com/jwawawawwa/EdgeAgentsTools-Revkit2/releases)）。
 
 ---
 
-## 2. 为什么专门为 AI Agent 重新设计（核心思路）
+## 1. 为什么专门为 AI Agent 重新设计（核心思路）
 
 传统静态分析工具（`readelf` / `objdump` / `strings` / `jadx` / `ghidra`）面向人类或重型桌面环境，直接接入边缘 Agent 沙箱存在四大痛点：
 - **Token 爆炸与低信噪比**：无差别扫描 `.text` 伪字符串、展开数百条 CRT 样板导入、默认吐 hexdump，一次输出 27 KB 里 80%+ 是噪音；
@@ -61,7 +22,7 @@ flowchart TB
 
 ---
 
-## 3. 引擎架构与仓库目录
+## 2. 引擎架构与仓库目录
 
 ```mermaid
 flowchart LR
@@ -108,7 +69,7 @@ EdgeAgentsTools-Revkit2/
 
 ---
 
-## 4. 核心技术栈与安全护栏
+## 3. 核心技术栈与安全护栏
 
 ### 纯 Rust 零 C 依赖三件套
 | Crate | 职责 | 特性裁剪 |
@@ -130,7 +91,7 @@ EdgeAgentsTools-Revkit2/
 
 ---
 
-## 5. 5-Action 接口与快速使用
+## 4. 5-Action 接口与快速使用
 
 | `action` | 用途 | 关键参数 |
 | :--- | :--- | :--- |
