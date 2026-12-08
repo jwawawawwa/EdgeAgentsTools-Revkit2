@@ -26,10 +26,10 @@ permissions:
   filesystem:
     readOnlyRoot: true
     workspaceMount: /workspace
-resources:
-  cpuMillicores: 500
-  memoryMB: 192
-  timeoutSeconds: 20
+  resources:
+    cpuMillicores: 500
+    memoryMB: 192
+    timeoutSeconds: 20
 inputSchema:
   type: object
   properties:
@@ -97,7 +97,7 @@ inputSchema:
       description: "String tag filter list for query(kind=strings)."
     category:
       type: string
-      description: "Category filter for query(kind=imports) or crypto."
+      description: "Category filter for query(kind=imports)."
     library:
       type: string
       description: "Library name filter for query(kind=imports)."
