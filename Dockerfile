@@ -5,7 +5,7 @@ RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-RUN cargo build --release --bin edgetools-revkit2-rs \
+RUN cargo build --release --locked --bin edgetools-revkit2-rs \
  && strip target/release/edgetools-revkit2-rs
 
 # Ultra-minimal zero-trust scratch image running strictly as non-root 65532:65532
