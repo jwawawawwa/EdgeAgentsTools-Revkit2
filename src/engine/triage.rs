@@ -130,6 +130,15 @@ pub(crate) fn hex_u64(v: u64) -> String {
     format!("0x{:x}", v)
 }
 
+fn push_member_chain(tgt: &mut Vec<(&'static str, JsonValue)>, payload: &ResolvedPayload) {
+    if !payload.member_chain.is_empty() {
+        tgt.push((
+            "memberChain",
+            JsonValue::Array(payload.member_chain.iter().map(JsonValue::str_val).collect()),
+        ));
+    }
+}
+
 pub(crate) fn compute_payload_sha256(payload: &ResolvedPayload) -> Result<(String, u64), String> {
     if !payload.data.is_empty() || payload.container_kind.is_none() {
         return Ok((sha256_hex(&payload.data), payload.data.len() as u64));
@@ -1436,7 +1445,9 @@ fn detect_decoded_rdtsc_in_user_or_unknown(
             continue;
         }
         let slice = &data[start..end];
-        if !slice.windows(2).any(|w| w == [0x0f, 0x31]) {
+        if !slice.windows(2).any(|w| w == [0x0f, 0x31])
+            && !slice.windows(3).any(|w| w == [0x0f, 0x01, 0xf9])
+        {
             continue;
         }
 
@@ -2587,21 +2598,21 @@ pub(crate) fn run_triage(
                 info.encrypted_pyz
             );
 
+            let mut tgt = vec![
+                ("filename", JsonValue::str_val(&base_filename)),
+                ("sizeBytes", JsonValue::Uint(size_bytes)),
+                ("sha256", JsonValue::str_val(&input_sha256)),
+                ("format", JsonValue::str_val("PyInstaller")),
+                ("arch", JsonValue::str_val("cpython-vm")),
+            ];
+            push_member_chain(&mut tgt, payload);
+
             let mut root_entries = vec![
                 ("schemaVersion", JsonValue::str_val("3.0.0")),
                 ("action", JsonValue::str_val("triage")),
                 ("status", JsonValue::str_val("succeeded")),
                 ("summary", JsonValue::str_val(summary)),
-                (
-                    "target",
-                    JsonValue::obj(vec![
-                        ("filename", JsonValue::str_val(&base_filename)),
-                        ("sizeBytes", JsonValue::Uint(size_bytes)),
-                        ("sha256", JsonValue::str_val(&input_sha256)),
-                        ("format", JsonValue::str_val("PyInstaller")),
-                        ("arch", JsonValue::str_val("cpython-vm")),
-                    ]),
-                ),
+                ("target", JsonValue::obj(tgt)),
                 (
                     "toolchain",
                     JsonValue::obj(vec![
@@ -2677,21 +2688,21 @@ pub(crate) fn run_triage(
                 modules.len(),
                 encrypted
             );
+            let mut tgt = vec![
+                ("filename", JsonValue::str_val(&base_filename)),
+                ("sizeBytes", JsonValue::Uint(size_bytes)),
+                ("sha256", JsonValue::str_val(&input_sha256)),
+                ("format", JsonValue::str_val("PYZ")),
+                ("arch", JsonValue::str_val("cpython-vm")),
+            ];
+            push_member_chain(&mut tgt, payload);
+
             let mut root_entries = vec![
                 ("schemaVersion", JsonValue::str_val("3.0.0")),
                 ("action", JsonValue::str_val("triage")),
                 ("status", JsonValue::str_val("succeeded")),
                 ("summary", JsonValue::str_val(summary)),
-                (
-                    "target",
-                    JsonValue::obj(vec![
-                        ("filename", JsonValue::str_val(&base_filename)),
-                        ("sizeBytes", JsonValue::Uint(size_bytes)),
-                        ("sha256", JsonValue::str_val(&input_sha256)),
-                        ("format", JsonValue::str_val("PYZ")),
-                        ("arch", JsonValue::str_val("cpython-vm")),
-                    ]),
-                ),
+                ("target", JsonValue::obj(tgt)),
                 (
                     "toolchain",
                     JsonValue::obj(vec![
@@ -2953,21 +2964,21 @@ pub(crate) fn run_triage(
                 main_class.as_deref().unwrap_or("none")
             );
 
+            let mut tgt = vec![
+                ("filename", JsonValue::str_val(&base_filename)),
+                ("sizeBytes", JsonValue::Uint(size_bytes)),
+                ("sha256", JsonValue::str_val(&input_sha256)),
+                ("format", JsonValue::str_val("JAR")),
+                ("arch", JsonValue::str_val("jvm")),
+            ];
+            push_member_chain(&mut tgt, payload);
+
             let mut root_entries = vec![
                 ("schemaVersion", JsonValue::str_val("3.0.0")),
                 ("action", JsonValue::str_val("triage")),
                 ("status", JsonValue::str_val("succeeded")),
                 ("summary", JsonValue::str_val(summary)),
-                (
-                    "target",
-                    JsonValue::obj(vec![
-                        ("filename", JsonValue::str_val(&base_filename)),
-                        ("sizeBytes", JsonValue::Uint(size_bytes)),
-                        ("sha256", JsonValue::str_val(&input_sha256)),
-                        ("format", JsonValue::str_val("JAR")),
-                        ("arch", JsonValue::str_val("jvm")),
-                    ]),
-                ),
+                ("target", JsonValue::obj(tgt)),
                 (
                     "toolchain",
                     JsonValue::obj(vec![
@@ -3249,21 +3260,21 @@ pub(crate) fn run_triage(
                 native_libs.len()
             );
 
+            let mut tgt = vec![
+                ("filename", JsonValue::str_val(&base_filename)),
+                ("sizeBytes", JsonValue::Uint(size_bytes)),
+                ("sha256", JsonValue::str_val(&input_sha256)),
+                ("format", JsonValue::str_val("APK")),
+                ("arch", JsonValue::str_val("dalvik")),
+            ];
+            push_member_chain(&mut tgt, payload);
+
             let mut root_entries = vec![
                 ("schemaVersion", JsonValue::str_val("3.0.0")),
                 ("action", JsonValue::str_val("triage")),
                 ("status", JsonValue::str_val("succeeded")),
                 ("summary", JsonValue::str_val(summary)),
-                (
-                    "target",
-                    JsonValue::obj(vec![
-                        ("filename", JsonValue::str_val(&base_filename)),
-                        ("sizeBytes", JsonValue::Uint(size_bytes)),
-                        ("sha256", JsonValue::str_val(&input_sha256)),
-                        ("format", JsonValue::str_val("APK")),
-                        ("arch", JsonValue::str_val("dalvik")),
-                    ]),
-                ),
+                ("target", JsonValue::obj(tgt)),
                 (
                     "toolchain",
                     JsonValue::obj(vec![
@@ -3538,22 +3549,22 @@ pub(crate) fn run_triage(
                 rich.imports.len()
             );
 
+            let mut tgt = vec![
+                ("filename", JsonValue::str_val(&base_filename)),
+                ("sizeBytes", JsonValue::Uint(size_bytes)),
+                ("sha256", JsonValue::str_val(&input_sha256)),
+                ("format", JsonValue::str_val("WASM")),
+                ("arch", JsonValue::str_val("wasm32")),
+                ("bitness", JsonValue::Uint(32)),
+            ];
+            push_member_chain(&mut tgt, payload);
+
             JsonValue::obj(vec![
                 ("schemaVersion", JsonValue::str_val("3.0.0")),
                 ("action", JsonValue::str_val("triage")),
                 ("status", JsonValue::str_val("succeeded")),
                 ("summary", JsonValue::str_val(summary)),
-                (
-                    "target",
-                    JsonValue::obj(vec![
-                        ("filename", JsonValue::str_val(&base_filename)),
-                        ("sizeBytes", JsonValue::Uint(size_bytes)),
-                        ("sha256", JsonValue::str_val(&input_sha256)),
-                        ("format", JsonValue::str_val("WASM")),
-                        ("arch", JsonValue::str_val("wasm32")),
-                        ("bitness", JsonValue::Uint(32)),
-                    ]),
-                ),
+                ("target", JsonValue::obj(tgt)),
                 (
                     "toolchain",
                     JsonValue::obj(vec![
@@ -3616,21 +3627,21 @@ pub(crate) fn run_triage(
                 });
             }
             let summary = format!("ZIP container with {} member(s)", entries.len());
+            let mut tgt = vec![
+                ("filename", JsonValue::str_val(&base_filename)),
+                ("sizeBytes", JsonValue::Uint(size_bytes)),
+                ("sha256", JsonValue::str_val(&input_sha256)),
+                ("format", JsonValue::str_val("ZIP")),
+                ("arch", JsonValue::str_val("container")),
+            ];
+            push_member_chain(&mut tgt, payload);
+
             let mut root_entries = vec![
                 ("schemaVersion", JsonValue::str_val("3.0.0")),
                 ("action", JsonValue::str_val("triage")),
                 ("status", JsonValue::str_val("succeeded")),
                 ("summary", JsonValue::str_val(summary)),
-                (
-                    "target",
-                    JsonValue::obj(vec![
-                        ("filename", JsonValue::str_val(&base_filename)),
-                        ("sizeBytes", JsonValue::Uint(size_bytes)),
-                        ("sha256", JsonValue::str_val(&input_sha256)),
-                        ("format", JsonValue::str_val("ZIP")),
-                        ("arch", JsonValue::str_val("container")),
-                    ]),
-                ),
+                ("target", JsonValue::obj(tgt)),
                 (
                     "toolchain",
                     JsonValue::obj(vec![("packers", JsonValue::Array(Vec::new()))]),

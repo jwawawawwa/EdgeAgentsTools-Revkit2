@@ -240,7 +240,7 @@ fn build_py311_pyc() -> Vec<u8> {
     out
 }
 
-fn build_java_main_class(class_name: &str, flag_str: &str) -> Vec<u8> {
+fn build_java_class(class_name: &str, method_name: &str, flag_str: &str) -> Vec<u8> {
     let mut cp: Vec<Vec<u8>> = Vec::new();
     let add_utf8 = |cp: &mut Vec<Vec<u8>>, s: &str| -> u16 {
         let mut e = vec![1u8];
@@ -288,7 +288,7 @@ fn build_java_main_class(class_name: &str, flag_str: &str) -> Vec<u8> {
     let m_eq = add_mref(&mut cp, c_str_cls, nat_eq); // 10
     let u_flag = add_utf8(&mut cp, flag_str); // 11
     let s_flag = add_str(&mut cp, u_flag); // 12
-    let u_main = add_utf8(&mut cp, "main"); // 13
+    let u_main = add_utf8(&mut cp, method_name); // 13
     let u_main_d = add_utf8(&mut cp, "([Ljava/lang/String;)V"); // 14
     let u_code = add_utf8(&mut cp, "Code"); // 15
 
@@ -332,6 +332,10 @@ fn build_java_main_class(class_name: &str, flag_str: &str) -> Vec<u8> {
     cls.extend_from_slice(&0u16.to_be_bytes());
     cls.extend_from_slice(&0u16.to_be_bytes()); // class attrs
     cls
+}
+
+fn build_java_main_class(class_name: &str, flag_str: &str) -> Vec<u8> {
+    build_java_class(class_name, "main", flag_str)
 }
 
 fn build_zip(entries: &[(&str, u16, &[u8])]) -> Vec<u8> {
@@ -1171,6 +1175,33 @@ fn test_disasm_and_xrefs_across_pe_jar_apk_arm32() {
     .expect("arm32 clean note");
     let arm_s = arm_dis.to_compact_string();
     assert!(arm_s.contains("arm64-v8a"), "expected ARM32 note: {}", arm_s);
+
+    // 6. JAR cross-class disasm with `pkg/Class.method` syntax (`com/ctf/Other.check`)
+    let main_cls = build_java_main_class("com/ctf/Main", "flag{jar_main}");
+    let other_cls = build_java_class("com/ctf/Other", "check", "flag{jar_other_check}");
+    let manifest = b"Manifest-Version: 1.0\r\nMain-Class: com.ctf.Main\r\n\r\n";
+    let jar_bytes = build_zip(&[
+        ("META-INF/MANIFEST.MF", 0, manifest),
+        ("com/ctf/Main.class", 8, &main_cls),
+        ("com/ctf/Other.class", 8, &other_cls),
+    ]);
+    let jar_path = dir.0.join("multi.jar");
+    fs::write(&jar_path, &jar_bytes).expect("write multi.jar");
+
+    let jar_cross = dispatch(&ActionRequest {
+        action: ActionKind::Disasm,
+        input_file: Some(jar_path.to_string_lossy().into_owned()),
+        target: Some("com/ctf/Other.check".to_string()),
+        emit_progress: false,
+        ..ActionRequest::default()
+    })
+    .expect("disasm cross-class com/ctf/Other.check");
+    let jcs = jar_cross.to_compact_string();
+    assert!(
+        jcs.contains("flag{jar_other_check}"),
+        "expected cross-class constant from com/ctf/Other.class: {}",
+        jcs
+    );
 }
 
 #[test]
