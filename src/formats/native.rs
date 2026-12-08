@@ -145,19 +145,7 @@ pub fn parse_native_rich(data: &[u8]) -> Option<NativeRichInfo> {
 
 /// Map a virtual address to a raw file offset using parsed native section mappings.
 pub fn va_to_offset(info: &NativeRichInfo, va: u64) -> Option<u64> {
-    for s in &info.sections {
-        if s.size == 0 {
-            continue;
-        }
-        let span = s.virtual_size.max(s.size);
-        if va >= s.va && va < s.va.saturating_add(span) {
-            let delta = va - s.va;
-            if delta < s.size {
-                return Some(s.offset.saturating_add(delta));
-            }
-        }
-    }
-    None
+    va_to_offset_in_sections(&info.sections, va)
 }
 
 /// Map a raw file offset to a virtual address using parsed native section mappings.
@@ -651,7 +639,7 @@ pub fn classify_import(library: &str, symbol: &str, is_mingw_or_crt: bool) -> (S
         || sym_low.starts_with("__cxa_")
         || sym_low.starts_with("__cxx");
 
-    if is_crt_prefix || CRT_RUNTIME_SYMS.iter().any(|&c| sym_low == c) {
+    if is_crt_prefix || matches_any(CRT_RUNTIME_SYMS) {
         return ("crt_runtime".to_string(), true);
     }
 
@@ -862,6 +850,9 @@ fn section_name_for_va(sections: &[RichSection], va: u64) -> Option<String> {
         return None;
     }
     for s in sections {
+        if s.va == 0 {
+            continue;
+        }
         let span = s.virtual_size.max(s.size);
         if span > 0 && va >= s.va && va < s.va.saturating_add(span) {
             return Some(s.name.clone());
@@ -875,7 +866,7 @@ fn va_to_offset_in_sections(sections: &[RichSection], va: u64) -> Option<u64> {
         return None;
     }
     for s in sections {
-        if s.size == 0 {
+        if s.size == 0 || s.va == 0 {
             continue;
         }
         let span = s.virtual_size.max(s.size);
@@ -1654,6 +1645,7 @@ fn parse_pe_rich<Pe: ImageNtHeaders>(data: &[u8]) -> Option<NativeRichInfo> {
         let exc_slice = pe
             .data_directory(pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION)
             .and_then(|dd| dd.data(data, &pe.section_table()).ok())
+            .filter(|b| !b.is_empty())
             .or_else(|| {
                 pe.section_by_name(".pdata")
                     .and_then(|s| s.data().ok())
@@ -1743,6 +1735,61 @@ fn parse_pe_rich<Pe: ImageNtHeaders>(data: &[u8]) -> Option<NativeRichInfo> {
         symbol: String,
         iat_va: Option<u64>,
     }
+    let collect_cross_section_thunks = |library: &str,
+                                        lookup_rva: u32,
+                                        iat_rva: u32,
+                                        out: &mut Vec<RawImport>| {
+        if lookup_rva == 0 {
+            return;
+        }
+        let Some(slice) = pe.section_table().pe_data_at(data, lookup_rva) else {
+            return;
+        };
+        let step = if is_64 { 8usize } else { 4usize };
+        let ptr_step = step as u64;
+        for (idx, chunk) in slice
+            .chunks_exact(step)
+            .take(crate::formats::MAX_IMPORTS)
+            .enumerate()
+        {
+            let val = if is_64 {
+                u64::from_le_bytes(chunk.try_into().unwrap())
+            } else {
+                u64::from(u32::from_le_bytes(chunk.try_into().unwrap()))
+            };
+            if val == 0 {
+                break;
+            }
+            let is_ordinal = if is_64 {
+                (val & (1u64 << 63)) != 0
+            } else {
+                (val & (1u64 << 31)) != 0
+            };
+            let sym_name = if is_ordinal {
+                Some(format!("ordinal#{}", (val & 0xffff) as u16))
+            } else {
+                let hint_rva = (val & 0x7fff_ffff) as u32;
+                read_pe_hint_name_at_rva(data, &pe.section_table(), hint_rva)
+            };
+            if let Some(sym) = sym_name {
+                if !sym.is_empty() {
+                    let thunk_iat_va = if iat_rva != 0 {
+                        Some(
+                            image_base
+                                .wrapping_add(u64::from(iat_rva).saturating_add((idx as u64) * ptr_step)),
+                        )
+                    } else {
+                        None
+                    };
+                    out.push(RawImport {
+                        library: library.to_string(),
+                        symbol: sym,
+                        iat_va: thunk_iat_va,
+                    });
+                }
+            }
+        }
+    };
     let mut raw_imports = Vec::new();
     let ptr_bytes = if is_64 { 8u64 } else { 4u64 };
 
@@ -1807,6 +1854,8 @@ fn parse_pe_rich<Pe: ImageNtHeaders>(data: &[u8]) -> Option<NativeRichInfo> {
                         }
                         idx += 1;
                     }
+                } else {
+                    collect_cross_section_thunks(&library, lookup_rva, iat_rva, &mut raw_imports);
                 }
             }
         }
@@ -1863,6 +1912,8 @@ fn parse_pe_rich<Pe: ImageNtHeaders>(data: &[u8]) -> Option<NativeRichInfo> {
                         }
                         idx += 1;
                     }
+                } else {
+                    collect_cross_section_thunks(&library, int_rva, iat_rva, &mut raw_imports);
                 }
             }
         }
