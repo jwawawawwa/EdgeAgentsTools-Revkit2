@@ -1,5 +1,7 @@
 target/
 .git/
+docs/
+tests/
+out/
 *.log
 *.tmp
-out/
