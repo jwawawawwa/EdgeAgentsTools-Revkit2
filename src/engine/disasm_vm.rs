@@ -75,7 +75,7 @@ const PY_NB_OPS: [&str; 26] = [
 
 fn py_have_argument(minor: u8) -> u8 {
     if minor >= 13 {
-        44
+        45
     } else {
         90
     }
@@ -903,7 +903,6 @@ pub fn disasm_python_code(
             "COMPARE_OP" => {
                 let (idx, wrap_bool) = match minor {
                     8..=11 => (arg, false),
-                    12 => (arg >> 4, false),
                     _ => (arg >> 5, (arg & 16) != 0),
                 };
                 let table: &[&str] = if minor == 8 { &PY_CMP_OP_38 } else { &PY_CMP_OP };
@@ -1998,7 +1997,11 @@ pub fn disasm_dalvik_code(
                         }
                         DalvikFmt::F21h if pc + 1 < insns_u16.len() => {
                             let imm = insns_u16[pc + 1];
-                            (format!("{} v{}, #0x{:04x}0000", mnem, hi, imm), 2)
+                            if op == 0x19 {
+                                (format!("{} v{}, #0x{:04x}000000000000", mnem, hi, imm), 2)
+                            } else {
+                                (format!("{} v{}, #0x{:04x}0000", mnem, hi, imm), 2)
+                            }
                         }
                         DalvikFmt::F21c(ref_kind) if pc + 1 < insns_u16.len() => {
                             let idx = insns_u16[pc + 1] as usize;
