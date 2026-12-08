@@ -7,7 +7,7 @@ metadata:
   summary: "Zero-dependency, pure-fact static reverse-engineering engine for PE/ELF/Mach-O/WASM, Python (.pyc/PyInstaller), Java (.class/.jar), and Android (.apk/AXML/.dex/.so). Provides 5 bounded actions (triage, disasm, xrefs, query, bytes), up to 3-hop nested member recursion, one-shot inline main disassembly, section-aware smart strings, deterministic compact JSON stdout (<=16KB), and lazy artifact output."
   channel: official-open-source
   license: MIT
-  repository: https://github.com/jwawawawwa/edgetools-revkit2-rs
+  repository: https://github.com/jwawawawwa/EdgeAgentsTools-Revkit2
 runtime:
   protocol: cli-json
   image: ghcr.io/edgetools/edgetools-revkit2-rs@sha256:0000000000000000000000000000000000000000000000000000000000000000
