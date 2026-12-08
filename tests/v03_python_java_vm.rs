@@ -749,3 +749,76 @@ fn test_jvm_switch_wide_and_dalvik_payloads_and_clamp() {
     assert_eq!(clamped.lines.len(), 300);
     assert!(clamped.truncated);
 }
+
+#[test]
+fn test_python_312_compare_op_and_minor_cleanups() {
+    // Python 3.12 COMPARE_OP (107) has 1 CACHE entry and encodes op as (arg >> 5) with bool flag (arg & 16):
+    //   64 -> ==
+    //   80 -> bool(==)
+    //   96 -> !=
+    let bc_312: Vec<u8> = vec![
+        107, 64, 0, 0, // COMPARE_OP 64 (==) + 1 CACHE
+        107, 80, 0, 0, // COMPARE_OP 80 (bool(==)) + 1 CACHE
+        107, 96, 0, 0, // COMPARE_OP 96 (!=) + 1 CACHE
+        83, 0, // RETURN_VALUE
+    ];
+    let marshal_312 = build_py311_code_marshal(
+        "cmp312",
+        "cmp312",
+        "cmp312.py",
+        &bc_312,
+        &[],
+        &[],
+        &[],
+    );
+    let pyc_312 = wrap_pyc(default_magic_for_minor(12), &marshal_312);
+    let rich_312 = parse_pyc_rich(&pyc_312).expect("Python 3.12 .pyc");
+    assert_eq!(rich_312.python_minor, Some(12));
+    let root_312 = rich_312.root.as_ref().unwrap();
+    let dis_312 = disasm_python_code(root_312, rich_312.python_minor, 80);
+    assert_eq!(dis_312.lines.len(), 4, "3.12 CACHE desync: {:?}", dis_312.lines);
+    assert!(dis_312.lines[0].ends_with("; =="), "expected ==: {}", dis_312.lines[0]);
+    assert!(
+        dis_312.lines[1].ends_with("; bool(==)"),
+        "expected bool(==): {}",
+        dis_312.lines[1]
+    );
+    assert!(dis_312.lines[2].ends_with("; !="), "expected !=: {}", dis_312.lines[2]);
+    assert!(dis_312.lines[3].contains("RETURN_VALUE"));
+
+    // Python 3.13 WITH_EXCEPT_START (opcode 44) must NOT take an operand (HAVE_ARGUMENT = 45)
+    let bc_313: Vec<u8> = vec![44, 0, 36, 0]; // WITH_EXCEPT_START, RETURN_VALUE
+    let marshal_313 = build_py311_code_marshal(
+        "with313",
+        "with313",
+        "with313.py",
+        &bc_313,
+        &[],
+        &[],
+        &[],
+    );
+    let pyc_313 = wrap_pyc(default_magic_for_minor(13), &marshal_313);
+    let rich_313 = parse_pyc_rich(&pyc_313).expect("Python 3.13 .pyc");
+    let dis_313 = disasm_python_code(rich_313.root.as_ref().unwrap(), Some(13), 80);
+    assert_eq!(dis_313.lines.len(), 2);
+    assert!(
+        dis_313.lines[0].ends_with("WITH_EXCEPT_START"),
+        "WITH_EXCEPT_START must not print spurious arg: {}",
+        dis_313.lines[0]
+    );
+
+    // Dalvik const-wide/high16 (0x19) must emit 12 trailing hex zeros vs 4 for const/high16 (0x15)
+    let dalvik_high16: Vec<u16> = vec![0x0015, 0x1234, 0x0119, 0xabcd, 0x000e];
+    let dis_d = disasm_dalvik_code(&dalvik_high16, &[], &[], &[], &[], 80);
+    assert_eq!(dis_d.lines.len(), 3);
+    assert!(
+        dis_d.lines[0].contains("#0x12340000"),
+        "expected 4 trailing zeros on const/high16: {}",
+        dis_d.lines[0]
+    );
+    assert!(
+        dis_d.lines[1].contains("#0xabcd000000000000"),
+        "expected 12 trailing zeros on const-wide/high16: {}",
+        dis_d.lines[1]
+    );
+}

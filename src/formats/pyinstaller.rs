@@ -304,7 +304,11 @@ pub fn detect_and_parse_pyinstaller<R: Read + Seek>(
             break;
         }
         let struct_len = u32_be(&toc_buf, pos).unwrap_or(0) as usize;
-        if struct_len < 18 || pos + struct_len > toc_buf.len() {
+        let Some(entry_end) = pos.checked_add(struct_len) else {
+            warnings.push("PyInstaller TOC entry length overflow".to_string());
+            break;
+        };
+        if struct_len < 18 || entry_end > toc_buf.len() {
             warnings.push("Malformed or truncated PyInstaller TOC entry".to_string());
             break;
         }
@@ -314,7 +318,7 @@ pub fn detect_and_parse_pyinstaller<R: Read + Seek>(
         let cflag = toc_buf[pos + 16];
         let typecode = toc_buf[pos + 17] as char;
 
-        let raw_name = &toc_buf[pos + 18..pos + struct_len];
+        let raw_name = &toc_buf[pos + 18..entry_end];
         let name_end = raw_name
             .iter()
             .position(|&b| b == 0)
@@ -329,7 +333,7 @@ pub fn detect_and_parse_pyinstaller<R: Read + Seek>(
             compressed: cflag != 0,
             typecode,
         });
-        pos += struct_len;
+        pos = entry_end;
     }
 
     let main_scripts: Vec<String> = entries

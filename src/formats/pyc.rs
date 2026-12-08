@@ -554,17 +554,22 @@ impl<'a> MarshalReader<'a> {
         let Some(&raw) = self.data.get(offset) else {
             return false;
         };
+        let (Some(hdr_start), Some(hdr_end)) = (offset.checked_add(1), offset.checked_add(5)) else {
+            return false;
+        };
         let tag = raw & 0x7f;
         match tag {
             b's' => {
-                let Some(len_bytes) = self.data.get(offset + 1..offset + 5) else {
+                let Some(len_bytes) = self.data.get(hdr_start..hdr_end) else {
                     return false;
                 };
                 let len = u32::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
-                offset + 5 + len <= self.data.len()
+                hdr_end
+                    .checked_add(len)
+                    .is_some_and(|total| total <= self.data.len())
             }
             b'r' => {
-                let Some(idx_bytes) = self.data.get(offset + 1..offset + 5) else {
+                let Some(idx_bytes) = self.data.get(hdr_start..hdr_end) else {
                     return false;
                 };
                 let idx = u32::from_le_bytes(idx_bytes.try_into().unwrap()) as usize;
