@@ -1,4 +1,4 @@
-# edgetools-revkit2-rs (`v0.3.0`)
+# EdgeAgentsTools-Revkit2 (`edgetools-revkit2-rs` v0.3.0)
 
 专为 **[EdgeAgentsTools](https://github.com/jwawawawwa/EdgeAgentsTools)** 零信任沙箱平台打造的 **Agent-First 多格式静态二进制分析引擎**。
 
