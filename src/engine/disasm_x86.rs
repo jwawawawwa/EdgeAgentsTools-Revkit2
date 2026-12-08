@@ -1,0 +1,774 @@
+//! `iced-x86` powered x86/x86_64 disassembler, CFG summarizer, and `main` candidate detector.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use iced_x86::{
+    Decoder, DecoderOptions, Formatter, Instruction, IntelFormatter, Mnemonic, OpKind, Register,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum X86Flow {
+    Next,
+    UnconditionalBranch,
+    IndirectBranch,
+    ConditionalBranch,
+    Return,
+    Call,
+    IndirectCall,
+    Exception,
+}
+
+pub(crate) fn classify_x86_flow(instr: &Instruction) -> X86Flow {
+    if instr.is_invalid() {
+        return X86Flow::Exception;
+    }
+    let is_direct_branch = matches!(
+        instr.op0_kind(),
+        OpKind::NearBranch16
+            | OpKind::NearBranch32
+            | OpKind::NearBranch64
+            | OpKind::FarBranch16
+            | OpKind::FarBranch32
+    );
+    match instr.mnemonic() {
+        Mnemonic::Ret
+        | Mnemonic::Retf
+        | Mnemonic::Iret
+        | Mnemonic::Sysret
+        | Mnemonic::Sysexit => X86Flow::Return,
+        Mnemonic::Call => {
+            if is_direct_branch {
+                X86Flow::Call
+            } else {
+                X86Flow::IndirectCall
+            }
+        }
+        Mnemonic::Syscall | Mnemonic::Sysenter => X86Flow::Call,
+        Mnemonic::Jmp => {
+            if is_direct_branch {
+                X86Flow::UnconditionalBranch
+            } else {
+                X86Flow::IndirectBranch
+            }
+        }
+        Mnemonic::Ja
+        | Mnemonic::Jae
+        | Mnemonic::Jb
+        | Mnemonic::Jbe
+        | Mnemonic::Jcxz
+        | Mnemonic::Je
+        | Mnemonic::Jecxz
+        | Mnemonic::Jg
+        | Mnemonic::Jge
+        | Mnemonic::Jl
+        | Mnemonic::Jle
+        | Mnemonic::Jne
+        | Mnemonic::Jno
+        | Mnemonic::Jnp
+        | Mnemonic::Jns
+        | Mnemonic::Jo
+        | Mnemonic::Jp
+        | Mnemonic::Jrcxz
+        | Mnemonic::Js
+        | Mnemonic::Loop
+        | Mnemonic::Loope
+        | Mnemonic::Loopne => X86Flow::ConditionalBranch,
+        Mnemonic::Ud0 | Mnemonic::Ud1 | Mnemonic::Ud2 => X86Flow::Exception,
+        _ => X86Flow::Next,
+    }
+}
+
+use crate::engine::model::{CfgSummary, DisasmResult, RichSection, RichSymbol};
+use crate::engine::request::MAX_DISASM_INSNS;
+
+const MAX_STRING_PREVIEW_CHARS: usize = 64;
+const MAX_MAIN_DETECT_INSNS: usize = 120;
+
+/// Escape control characters and quotes, truncating safely at char boundaries to ~64 chars.
+pub(crate) fn format_string_preview(raw: &str) -> String {
+    let mut escaped = String::with_capacity(raw.len().min(MAX_STRING_PREVIEW_CHARS) + 4);
+    let mut char_len = 0usize;
+    let mut truncated = false;
+    for ch in raw.chars() {
+        let mut buf = [0u8; 4];
+        let piece: &str = match ch {
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            '\\' => "\\\\",
+            '"' => "\\\"",
+            c if c.is_control() => {
+                let s = format!("\\x{:02x}", c as u32);
+                let add = s.chars().count();
+                if char_len + add > MAX_STRING_PREVIEW_CHARS {
+                    truncated = true;
+                    break;
+                }
+                escaped.push_str(&s);
+                char_len += add;
+                continue;
+            }
+            c => c.encode_utf8(&mut buf),
+        };
+        let add = piece.chars().count();
+        if char_len + add > MAX_STRING_PREVIEW_CHARS {
+            truncated = true;
+            break;
+        }
+        escaped.push_str(piece);
+        char_len += add;
+    }
+
+    if truncated {
+        let mut clipped: String = escaped
+            .chars()
+            .take(MAX_STRING_PREVIEW_CHARS.saturating_sub(3))
+            .collect();
+        clipped.push_str("...");
+        format!("\"{}\"", clipped)
+    } else {
+        format!("\"{}\"", escaped)
+    }
+}
+
+/// Build an Intel-syntax formatter with agent-friendly `0x`-prefixed lowercase hex.
+pub(crate) fn make_intel_formatter() -> IntelFormatter {
+    let mut formatter = IntelFormatter::new();
+    let opts = formatter.options_mut();
+    opts.set_hex_prefix("0x");
+    opts.set_hex_suffix("");
+    opts.set_uppercase_hex(false);
+    opts.set_small_hex_numbers_in_decimal(true);
+    opts.set_space_after_operand_separator(true);
+    opts.set_branch_leading_zeros(false);
+    opts.set_rip_relative_addresses(false);
+    formatter
+}
+
+/// Format a decoded instruction with `IntelFormatter` (or `(bad)` if invalid).
+pub(crate) fn format_x86_insn_text(formatter: &mut IntelFormatter, instr: &Instruction) -> String {
+    let mut out = String::new();
+    formatter.format(instr, &mut out);
+    out
+}
+
+pub(crate) fn extract_x86_call_target(instr: &Instruction) -> Option<u64> {
+    match classify_x86_flow(instr) {
+        X86Flow::Call => {
+            if matches!(
+                instr.op0_kind(),
+                OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+            ) {
+                let target = instr.near_branch_target();
+                if target != 0 {
+                    return Some(target);
+                }
+            }
+            None
+        }
+        X86Flow::IndirectCall => {
+            if instr.is_ip_rel_memory_operand() {
+                let target = instr.ip_rel_memory_address();
+                if target != 0 {
+                    return Some(target);
+                }
+            } else if instr.op0_kind() == OpKind::Memory
+                && instr.memory_base() == Register::None
+                && instr.memory_index() == Register::None
+            {
+                let target = instr.memory_displacement64();
+                if target != 0 {
+                    return Some(target);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn extract_x86_branch_target(instr: &Instruction) -> Option<u64> {
+    match classify_x86_flow(instr) {
+        X86Flow::ConditionalBranch | X86Flow::UnconditionalBranch => {
+            if matches!(
+                instr.op0_kind(),
+                OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+            ) {
+                Some(instr.near_branch_target())
+            } else {
+                None
+            }
+        }
+        X86Flow::IndirectBranch => {
+            if instr.is_ip_rel_memory_operand() {
+                Some(instr.ip_rel_memory_address())
+            } else if instr.op0_kind() == OpKind::Memory
+                && instr.memory_base() == Register::None
+                && instr.memory_index() == Register::None
+            {
+                let target = instr.memory_displacement64();
+                if target != 0 {
+                    Some(target)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Extract candidate memory/RIP-relative/immediate target VAs referenced by an instruction's operands.
+/// Tuple is `(target_va, allow_data_section_match)`.
+pub(crate) fn extract_x86_data_candidates(instr: &Instruction) -> Vec<(u64, bool)> {
+    let mut out = Vec::new();
+    let push_unique = |out: &mut Vec<(u64, bool)>, va: u64, allow_sec: bool| {
+        if va == 0 {
+            return;
+        }
+        if let Some(existing) = out.iter_mut().find(|(v, _)| *v == va) {
+            existing.1 |= allow_sec;
+        } else {
+            out.push((va, allow_sec));
+        }
+    };
+
+    for idx in 0..instr.op_count() {
+        match instr.op_kind(idx) {
+            OpKind::Memory => {
+                if instr.is_ip_rel_memory_operand() {
+                    push_unique(&mut out, instr.ip_rel_memory_address(), true);
+                } else if instr.memory_base() == Register::None
+                    && instr.memory_index() == Register::None
+                {
+                    push_unique(&mut out, instr.memory_displacement64(), true);
+                } else if instr.memory_displ_size() >= 4 && instr.memory_displacement64() != 0 {
+                    push_unique(&mut out, instr.memory_displacement64(), false);
+                }
+            }
+            OpKind::Immediate32 => {
+                push_unique(&mut out, u64::from(instr.immediate32()), true);
+            }
+            OpKind::Immediate64 => {
+                push_unique(&mut out, instr.immediate64(), true);
+            }
+            OpKind::Immediate32to64 => {
+                push_unique(&mut out, instr.immediate32to64() as u64, true);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn normalize_x86_bitness(bitness: u32) -> u32 {
+    match bitness {
+        16 => 16,
+        32 => 32,
+        _ => 64,
+    }
+}
+
+/// Disassemble up to `max_insns` (clamped to `MAX_DISASM_INSNS = 300`) x86/x86_64 instructions
+/// with inline symbol/string annotations and lightweight CFG summary.
+pub fn disasm_x86_window(
+    bytes: &[u8],
+    start_va: u64,
+    bitness: u32,
+    max_insns: usize,
+    sym_map: &BTreeMap<u64, String>,
+    str_map: &BTreeMap<u64, String>,
+    stop_at_ret: bool,
+) -> DisasmResult {
+    let bits = normalize_x86_bitness(bitness);
+    let arch = if bits == 64 { "x86_64" } else { "x86" }.to_string();
+    let cap = max_insns.min(MAX_DISASM_INSNS);
+    let symbol = sym_map.get(&start_va).cloned();
+
+    if bytes.is_empty() || cap == 0 {
+        return DisasmResult {
+            arch,
+            start_va: Some(start_va),
+            symbol,
+            lines: Vec::new(),
+            cfg: CfgSummary::default(),
+            truncated: !bytes.is_empty() && cap == 0,
+            note: if bytes.is_empty() {
+                Some("empty byte slice".to_string())
+            } else {
+                None
+            },
+        };
+    }
+
+    let mut decoder = Decoder::with_ip(bits, bytes, start_va, DecoderOptions::NONE);
+    let mut formatter = make_intel_formatter();
+
+    struct DecodedMeta {
+        ip: u64,
+        next_ip: u64,
+        flow: X86Flow,
+        branch_target: Option<u64>,
+    }
+
+    let mut lines = Vec::with_capacity(cap.min(128));
+    let mut meta = Vec::with_capacity(cap.min(128));
+    let mut callees = BTreeSet::new();
+    let mut refs_strings = BTreeSet::new();
+    let mut has_loop = false;
+    let mut stopped_cleanly = false;
+
+    while decoder.can_decode() && lines.len() < cap {
+        let instr = decoder.decode();
+        let ip = instr.ip();
+        let next_ip = instr.next_ip();
+        let flow = classify_x86_flow(&instr);
+        let insn_text = format_x86_insn_text(&mut formatter, &instr);
+
+        let mut comments: Vec<String> = Vec::new();
+        let mut push_comment = |c: String| {
+            if !comments.contains(&c) {
+                comments.push(c);
+            }
+        };
+
+        let mut handled_call_or_branch_va: Option<u64> = None;
+
+        if let Some(call_va) = extract_x86_call_target(&instr) {
+            if let Some(sym) = sym_map.get(&call_va) {
+                callees.insert(sym.clone());
+                push_comment(sym.clone());
+                handled_call_or_branch_va = Some(call_va);
+            } else if flow == X86Flow::Call {
+                callees.insert(format!("0x{:x}", call_va));
+            }
+        }
+
+        let branch_target = extract_x86_branch_target(&instr);
+        if matches!(
+            flow,
+            X86Flow::ConditionalBranch | X86Flow::UnconditionalBranch
+        ) {
+            if let Some(target) = branch_target {
+                if target >= start_va && target <= ip {
+                    has_loop = true;
+                }
+                if let Some(sym) = sym_map.get(&target) {
+                    push_comment(sym.clone());
+                    handled_call_or_branch_va = Some(target);
+                }
+            }
+        } else if flow == X86Flow::IndirectBranch {
+            if let Some(target) = branch_target {
+                if let Some(sym) = sym_map.get(&target) {
+                    push_comment(sym.clone());
+                    handled_call_or_branch_va = Some(target);
+                }
+            }
+        }
+
+        if !matches!(flow, X86Flow::IndirectCall | X86Flow::IndirectBranch) {
+            for (cand_va, _) in extract_x86_data_candidates(&instr) {
+                if handled_call_or_branch_va == Some(cand_va) {
+                    continue;
+                }
+                if let Some(s) = str_map.get(&cand_va) {
+                    refs_strings.insert(s.clone());
+                    push_comment(format_string_preview(s));
+                } else if let Some(sym) = sym_map.get(&cand_va) {
+                    push_comment(sym.clone());
+                }
+            }
+        }
+
+        if comments.is_empty() {
+            lines.push(format!("0x{:x}: {}", ip, insn_text));
+        } else {
+            lines.push(format!("0x{:x}: {} ; {}", ip, insn_text, comments.join(", ")));
+        }
+
+        meta.push(DecodedMeta {
+            ip,
+            next_ip,
+            flow,
+            branch_target,
+        });
+
+        if stop_at_ret {
+            if flow == X86Flow::Return {
+                stopped_cleanly = true;
+                break;
+            }
+            if flow == X86Flow::UnconditionalBranch {
+                let rem = &bytes[decoder.position()..];
+                if !rem.is_empty()
+                    && (rem.starts_with(&[0xcc, 0xcc])
+                        || rem.iter().all(|&b| b == 0xcc || b == 0x90 || b == 0x00))
+                {
+                    stopped_cleanly = true;
+                    break;
+                }
+            }
+            // Also avoid reading trailing `int3` padding immediately following an earlier `ret`/`jmp`
+            if instr.mnemonic() == Mnemonic::Int3 && meta.len() >= 2 {
+                let prev = meta[meta.len() - 2].flow;
+                if matches!(prev, X86Flow::Return | X86Flow::UnconditionalBranch) {
+                    lines.pop();
+                    meta.pop();
+                    stopped_cleanly = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    let truncated = !stopped_cleanly && lines.len() >= cap && decoder.can_decode();
+
+    let valid_ips: BTreeSet<u64> = meta.iter().map(|m| m.ip).collect();
+    let mut leaders = BTreeSet::new();
+    if let Some(first) = meta.first() {
+        leaders.insert(first.ip);
+    }
+    for m in &meta {
+        match m.flow {
+            X86Flow::ConditionalBranch | X86Flow::UnconditionalBranch => {
+                if let Some(target) = m.branch_target {
+                    if valid_ips.contains(&target) {
+                        leaders.insert(target);
+                    }
+                }
+                if valid_ips.contains(&m.next_ip) {
+                    leaders.insert(m.next_ip);
+                }
+            }
+            X86Flow::Call | X86Flow::IndirectCall | X86Flow::IndirectBranch | X86Flow::Return => {
+                if valid_ips.contains(&m.next_ip) {
+                    leaders.insert(m.next_ip);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    DisasmResult {
+        arch,
+        start_va: Some(start_va),
+        symbol,
+        lines,
+        cfg: CfgSummary {
+            blocks: leaders.len(),
+            callees: callees.into_iter().collect(),
+            refs_strings: refs_strings.into_iter().collect(),
+            has_loop,
+        },
+        truncated,
+        note: None,
+    }
+}
+
+pub(crate) fn slice_for_va<'a>(
+    data: &'a [u8],
+    sections: &[RichSection],
+    va: u64,
+) -> Option<&'a [u8]> {
+    if va == 0 {
+        return None;
+    }
+    for s in sections {
+        if s.size == 0 || s.va == 0 {
+            continue;
+        }
+        let span = s.virtual_size.max(s.size);
+        if va >= s.va && va < s.va.saturating_add(span) {
+            let delta = va - s.va;
+            if delta < s.size {
+                let start = usize::try_from(s.offset.saturating_add(delta)).ok()?;
+                let sec_end = usize::try_from(s.offset.saturating_add(s.size))
+                    .unwrap_or(usize::MAX)
+                    .min(data.len());
+                if start < sec_end {
+                    return Some(&data[start..sec_end]);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_va_in_code_section(sections: &[RichSection], va: u64) -> bool {
+    if va == 0 {
+        return false;
+    }
+    sections.iter().any(|s| {
+        if !s.is_code || s.va == 0 {
+            return false;
+        }
+        let span = s.virtual_size.max(s.size);
+        span > 0 && va >= s.va && va < s.va.saturating_add(span)
+    })
+}
+
+fn is_crt_init_symbol(name: &str) -> bool {
+    let trimmed = name
+        .strip_prefix("__imp_")
+        .unwrap_or(name)
+        .split('@')
+        .next()
+        .unwrap_or(name);
+    let low = trimmed.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "__security_init_cookie",
+        "_initterm",
+        "__scrt_common_main",
+        "__tmaincrtstartup",
+        "__mingw_crtstartup",
+        "_pei386_runtime_relocator",
+        "__getmainargs",
+        "__wgetmainargs",
+        "__set_app_type",
+        "__p__fmode",
+        "__p__commode",
+        "__p___argc",
+        "__p___argv",
+        "___main",
+        "__main",
+        "getcommandline",
+        "getstartupinfo",
+    ];
+    PATTERNS.iter().any(|p| low.contains(p))
+}
+
+fn is_exit_symbol(name: &str) -> bool {
+    let trimmed = name
+        .strip_prefix("__imp_")
+        .unwrap_or(name)
+        .split('@')
+        .next()
+        .unwrap_or(name);
+    let low = trimmed.to_ascii_lowercase();
+    let stripped = low.strip_prefix('_').unwrap_or(&low);
+    matches!(stripped, "exit" | "cexit" | "exitprocess") || low == "_exit"
+}
+
+fn is_libc_start_main_symbol(name: &str) -> bool {
+    let trimmed = name
+        .strip_prefix("__imp_")
+        .unwrap_or(name)
+        .split('@')
+        .next()
+        .unwrap_or(name);
+    let low = trimmed.to_ascii_lowercase();
+    low.contains("libc_start_main")
+}
+
+/// Detect the most likely `main` / entry-function VA on x86/x86_64 binaries.
+/// Returns `Some((va, confidence, reason))`:
+/// - `("high", "symtab")` for exact symbol matches (`main`, `_main`, `wmain`, `WinMain`, `wWinMain`, `main.main`)
+/// - `("medium", "crt_pattern")` for ELF `__libc_start_main` or PE/MinGW/MSVC CRT startup patterns
+/// - `("low", "entry_point")` fallback when `entry_va != 0`.
+pub fn detect_x86_main_candidate(
+    data: &[u8],
+    sections: &[RichSection],
+    entry_va: u64,
+    symbols: &[RichSymbol],
+    bitness: u32,
+) -> Option<(u64, String, String)> {
+    const EXACT_NAMES: &[&str] = &["main", "_main", "wmain", "WinMain", "wWinMain", "main.main"];
+    for target_name in EXACT_NAMES {
+        if let Some(sym) = symbols
+            .iter()
+            .find(|s| s.va != 0 && s.name == *target_name && s.kind == "func")
+            .or_else(|| symbols.iter().find(|s| s.va != 0 && s.name == *target_name))
+        {
+            return Some((sym.va, "high".to_string(), "symtab".to_string()));
+        }
+    }
+    const WIN32_VARIANTS: &[&str] = &[
+        "_wmain",
+        "_WinMain",
+        "_wWinMain",
+        "_WinMain@16",
+        "_wWinMain@16",
+    ];
+    for target_name in WIN32_VARIANTS {
+        if let Some(sym) = symbols.iter().find(|s| s.va != 0 && s.name == *target_name) {
+            return Some((sym.va, "high".to_string(), "symtab".to_string()));
+        }
+    }
+
+    if entry_va != 0 {
+        let bits = normalize_x86_bitness(bitness);
+        let mut sym_by_va: BTreeMap<u64, &str> = BTreeMap::new();
+        for s in symbols {
+            if s.va != 0 {
+                sym_by_va.entry(s.va).or_insert(s.name.as_str());
+            }
+        }
+
+        let mut cur_va = entry_va;
+        let mut total_insns = 0usize;
+        let mut hops = 0usize;
+
+        let mut last_rdi_cand: Option<u64> = None;
+        let mut last_push_imm: Option<u64> = None;
+        let mut saw_xor_ebp_ebp = false;
+        let mut saw_crt_init = false;
+        let mut last_local_call: Option<u64> = None;
+        let mut saw_cond_branch = false;
+        let mut stripped_libc_cand: Option<u64> = None;
+
+        while total_insns < MAX_MAIN_DETECT_INSNS && hops <= 2 {
+            let Some(slice) = slice_for_va(data, sections, cur_va) else {
+                break;
+            };
+            let mut decoder = Decoder::with_ip(bits, slice, cur_va, DecoderOptions::NONE);
+            let mut jumped_to_next: Option<u64> = None;
+
+            while decoder.can_decode() && total_insns < MAX_MAIN_DETECT_INSNS {
+                let instr = decoder.decode();
+                total_insns += 1;
+                let flow = classify_x86_flow(&instr);
+
+                // If previous call looked like stripped __libc_start_main and this is `hlt`, confirm it.
+                if let Some(cand) = stripped_libc_cand.take() {
+                    if instr.mnemonic() == Mnemonic::Hlt {
+                        return Some((cand, "medium".to_string(), "crt_pattern".to_string()));
+                    }
+                }
+
+                // Track RDI / EDI assignments (x86_64 System V 1st arg to __libc_start_main).
+                if instr.op_count() == 2
+                    && instr.op0_kind() == OpKind::Register
+                    && matches!(instr.op0_register(), Register::RDI | Register::EDI)
+                {
+                    match instr.mnemonic() {
+                        Mnemonic::Lea if instr.is_ip_rel_memory_operand() => {
+                            last_rdi_cand = Some(instr.ip_rel_memory_address());
+                        }
+                        Mnemonic::Lea
+                            if instr.memory_base() == Register::None
+                                && instr.memory_index() == Register::None =>
+                        {
+                            last_rdi_cand = Some(instr.memory_displacement64());
+                        }
+                        Mnemonic::Mov => {
+                            last_rdi_cand = match instr.op1_kind() {
+                                OpKind::Immediate32 => Some(u64::from(instr.immediate32())),
+                                OpKind::Immediate64 => Some(instr.immediate64()),
+                                OpKind::Immediate32to64 => Some(instr.immediate32to64() as u64),
+                                _ => None,
+                            };
+                        }
+                        _ => last_rdi_cand = None,
+                    }
+                }
+
+                // Track 32-bit cdecl `push imm32` (last push before `call __libc_start_main` is `main`).
+                if instr.mnemonic() == Mnemonic::Push && instr.op_count() == 1 {
+                    match instr.op0_kind() {
+                        OpKind::Immediate32 => {
+                            last_push_imm = Some(u64::from(instr.immediate32()));
+                        }
+                        OpKind::Immediate32to64 => {
+                            last_push_imm = Some(instr.immediate32to64() as u64);
+                        }
+                        _ => {}
+                    }
+                }
+
+                if instr.mnemonic() == Mnemonic::Xor
+                    && instr.op_count() == 2
+                    && instr.op0_kind() == OpKind::Register
+                    && instr.op1_kind() == OpKind::Register
+                    && instr.op0_register() == instr.op1_register()
+                    && matches!(instr.op0_register(), Register::EBP | Register::RBP)
+                    && total_insns <= 16
+                {
+                    saw_xor_ebp_ebp = true;
+                }
+
+                if matches!(flow, X86Flow::Call | X86Flow::IndirectCall) {
+                    if let Some(target) = extract_x86_call_target(&instr) {
+                        if let Some(&sym_name) = sym_by_va.get(&target) {
+                            if is_libc_start_main_symbol(sym_name) {
+                                let cand = if bits == 64 {
+                                    last_rdi_cand.or(last_push_imm)
+                                } else {
+                                    last_push_imm.or(last_rdi_cand)
+                                };
+                                if let Some(va) = cand.filter(|&v| v != 0) {
+                                    return Some((
+                                        va,
+                                        "medium".to_string(),
+                                        "crt_pattern".to_string(),
+                                    ));
+                                }
+                            } else if is_crt_init_symbol(sym_name) {
+                                saw_crt_init = true;
+                            } else if is_exit_symbol(sym_name) {
+                                if let Some(va) = last_local_call {
+                                    return Some((
+                                        va,
+                                        "medium".to_string(),
+                                        "crt_pattern".to_string(),
+                                    ));
+                                }
+                            } else if flow == X86Flow::Call
+                                && is_va_in_code_section(sections, target)
+                            {
+                                last_local_call = Some(target);
+                            }
+                        } else {
+                            if flow == X86Flow::Call
+                                && (sections.is_empty() || is_va_in_code_section(sections, target))
+                            {
+                                last_local_call = Some(target);
+                            }
+                            if saw_xor_ebp_ebp {
+                                if let Some(va) = last_rdi_cand {
+                                    if is_va_in_code_section(sections, va) {
+                                        stripped_libc_cand = Some(va);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if flow == X86Flow::ConditionalBranch {
+                    saw_cond_branch = true;
+                } else if flow == X86Flow::UnconditionalBranch && !saw_cond_branch {
+                    if let Some(target) = extract_x86_branch_target(&instr) {
+                        if is_va_in_code_section(sections, target) {
+                            jumped_to_next = Some(target);
+                            break;
+                        }
+                    }
+                } else if matches!(flow, X86Flow::Return | X86Flow::Exception)
+                    || instr.mnemonic() == Mnemonic::Hlt
+                {
+                    break;
+                }
+            }
+
+            if let Some(next_va) = jumped_to_next {
+                cur_va = next_va;
+                hops += 1;
+            } else {
+                break;
+            }
+        }
+
+        if saw_crt_init {
+            if let Some(va) = last_local_call {
+                return Some((va, "medium".to_string(), "crt_pattern".to_string()));
+            }
+        }
+
+        return Some((entry_va, "low".to_string(), "entry_point".to_string()));
+    }
+
+    None
+}
