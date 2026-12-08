@@ -512,6 +512,12 @@ fn test_elf64_symtab_va_size_and_plt_mapping() {
         info.plt_stubs
     );
     assert!(info.mitigations.contains(&("nx".to_string(), true)));
+
+    // Unmapped non-ALLOC sections (s.va == 0 like .shstrtab/.symtab) must NOT hijack VA=0 or low VA lookups
+    assert_eq!(va_to_offset(&info, 0), None);
+    assert_eq!(va_to_offset(&info, 0x10), None);
+    assert_eq!(va_to_offset(&info, 0x401100), Some(0x140));
+    assert_eq!(offset_to_va(&info, 0x268), None);
 }
 
 fn build_minimal_macho64(cputype: u32, dylib_path: &str) -> Vec<u8> {
@@ -927,4 +933,106 @@ fn test_elf64_go_pclntab_and_buildinfo_and_fat64() {
     let fat64_info = parse_native_rich(&fat64).expect("parse Fat64 Mach-O");
     assert_eq!(fat64_info.arch, "aarch64");
     assert_eq!(fat64_info.entry_off, Some(0x1400));
+}
+
+#[test]
+fn test_pe_cross_section_import_thunks_and_macho_crt_classify() {
+    // PE32+ where import directory is in .idata (RVA 0x2000) while ILT/IAT/hint-names reside in .rdata (RVA 0x3000)
+    let mut pe = vec![0u8; 0x800];
+    pe[0..2].copy_from_slice(b"MZ");
+    pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+
+    let nt = 0x80usize;
+    pe[nt..nt + 4].copy_from_slice(b"PE\0\0");
+    let coff = nt + 4;
+    pe[coff..coff + 2].copy_from_slice(&0x8664u16.to_le_bytes());
+    pe[coff + 2..coff + 4].copy_from_slice(&3u16.to_le_bytes()); // .text, .idata, .rdata
+    pe[coff + 16..coff + 18].copy_from_slice(&240u16.to_le_bytes());
+    pe[coff + 18..coff + 20].copy_from_slice(&0x0022u16.to_le_bytes());
+
+    let opt = coff + 20;
+    pe[opt..opt + 2].copy_from_slice(&0x020bu16.to_le_bytes());
+    pe[opt + 16..opt + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+    pe[opt + 24..opt + 32].copy_from_slice(&0x1_4000_0000u64.to_le_bytes());
+    pe[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes());
+    pe[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes());
+    pe[opt + 56..opt + 60].copy_from_slice(&0x4000u32.to_le_bytes());
+    pe[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes());
+    pe[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes());
+    pe[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+
+    // DataDirectory[1] Import Table -> .idata at RVA 0x2000, size 40
+    let dd = opt + 112;
+    pe[dd + 8..dd + 12].copy_from_slice(&0x2000u32.to_le_bytes());
+    pe[dd + 12..dd + 16].copy_from_slice(&40u32.to_le_bytes());
+
+    let sec0 = opt + 240;
+    pe[sec0..sec0 + 8].copy_from_slice(b".text\0\0\0");
+    pe[sec0 + 8..sec0 + 12].copy_from_slice(&0x100u32.to_le_bytes());
+    pe[sec0 + 12..sec0 + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+    pe[sec0 + 16..sec0 + 20].copy_from_slice(&0x200u32.to_le_bytes());
+    pe[sec0 + 20..sec0 + 24].copy_from_slice(&0x200u32.to_le_bytes());
+    pe[sec0 + 36..sec0 + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+
+    let sec1 = sec0 + 40;
+    pe[sec1..sec1 + 8].copy_from_slice(b".idata\0\0");
+    pe[sec1 + 8..sec1 + 12].copy_from_slice(&0x100u32.to_le_bytes());
+    pe[sec1 + 12..sec1 + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+    pe[sec1 + 16..sec1 + 20].copy_from_slice(&0x200u32.to_le_bytes());
+    pe[sec1 + 20..sec1 + 24].copy_from_slice(&0x400u32.to_le_bytes());
+    pe[sec1 + 36..sec1 + 40].copy_from_slice(&0xc000_0040u32.to_le_bytes());
+
+    let sec2 = sec0 + 80;
+    pe[sec2..sec2 + 8].copy_from_slice(b".rdata\0\0");
+    pe[sec2 + 8..sec2 + 12].copy_from_slice(&0x100u32.to_le_bytes());
+    pe[sec2 + 12..sec2 + 16].copy_from_slice(&0x3000u32.to_le_bytes());
+    pe[sec2 + 16..sec2 + 20].copy_from_slice(&0x200u32.to_le_bytes());
+    pe[sec2 + 20..sec2 + 24].copy_from_slice(&0x600u32.to_le_bytes());
+    pe[sec2 + 36..sec2 + 40].copy_from_slice(&0x4000_0040u32.to_le_bytes());
+
+    // .idata (0x400, RVA 0x2000): Import descriptor pointing ILT/IAT into .rdata (0x3000/0x3020)
+    pe[0x400..0x404].copy_from_slice(&0x3000u32.to_le_bytes()); // OriginalFirstThunk (in .rdata)
+    pe[0x40c..0x410].copy_from_slice(&0x2040u32.to_le_bytes()); // Name (in .idata)
+    pe[0x410..0x414].copy_from_slice(&0x3020u32.to_le_bytes()); // FirstThunk (in .rdata)
+    pe[0x440..0x44d].copy_from_slice(b"KERNEL32.dll\0");
+
+    // .rdata (0x600, RVA 0x3000): ILT entries -> GetProcAddress (RVA 0x3040) and ordinal #42
+    pe[0x600..0x608].copy_from_slice(&0x3040u64.to_le_bytes());
+    pe[0x608..0x610].copy_from_slice(&((1u64 << 63) | 42u64).to_le_bytes());
+    pe[0x642..0x651].copy_from_slice(b"GetProcAddress\0");
+
+    let info = parse_native_rich(&pe).expect("parse PE with cross-section thunks");
+    let gpa = info
+        .imports
+        .iter()
+        .find(|i| i.symbol == "GetProcAddress")
+        .expect("cross-section GetProcAddress resolved");
+    assert_eq!(gpa.library, "KERNEL32.dll");
+    assert_eq!(gpa.category, "dynamic_load");
+    assert_eq!(gpa.iat_va, Some(0x1_4000_3020));
+
+    let ord = info
+        .imports
+        .iter()
+        .find(|i| i.symbol == "ordinal#42")
+        .expect("cross-section ordinal#42 resolved");
+    assert_eq!(ord.iat_va, Some(0x1_4000_3028));
+
+    assert!(info
+        .plt_stubs
+        .contains(&(0x1_4000_3020, "GetProcAddress".to_string())));
+
+    // Mach-O leading-underscore CRT symbols should classify via matches_any
+    assert_eq!(
+        classify_import("/usr/lib/libSystem.B.dylib", "_abort", true),
+        ("crt_runtime".to_string(), true)
+    );
+    assert_eq!(
+        classify_import("/usr/lib/libSystem.B.dylib", "_signal", true),
+        ("crt_runtime".to_string(), true)
+    );
+    assert_eq!(
+        classify_import("/usr/lib/libSystem.B.dylib", "_main", true),
+        ("other".to_string(), false)
+    );
 }
