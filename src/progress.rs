@@ -20,6 +20,21 @@ pub struct ProgressReporter {
     pub stages: Vec<StageRecord>,
 }
 
+/// Formats a single NDJSON progress event line matching EdgeAgentsTools `ParseProgressNDJSON`.
+pub fn format_progress_line(stage: &str, pct: u8, elapsed_ms: u64, message: &str) -> String {
+    let mut line = String::with_capacity(128);
+    line.push_str("{\"type\":\"progress\",\"stage\":");
+    write_escaped_str(&mut line, stage);
+    line.push_str(",\"percent\":");
+    line.push_str(&pct.min(100).to_string());
+    line.push_str(",\"elapsedMs\":");
+    line.push_str(&elapsed_ms.to_string());
+    line.push_str(",\"message\":");
+    write_escaped_str(&mut line, message);
+    line.push_str("}\n");
+    line
+}
+
 impl ProgressReporter {
     pub fn new(enabled: bool) -> Self {
         let now = Instant::now();
@@ -52,16 +67,7 @@ impl ProgressReporter {
             return;
         }
 
-        let mut line = String::with_capacity(128);
-        line.push_str("{\"type\":\"progress\",\"stage\":");
-        write_escaped_str(&mut line, stage);
-        line.push_str(",\"pct\":");
-        line.push_str(&pct.min(100).to_string());
-        line.push_str(",\"elapsedMs\":");
-        line.push_str(&elapsed_ms.to_string());
-        line.push_str(",\"detail\":");
-        write_escaped_str(&mut line, detail);
-        line.push_str("}\n");
+        let line = format_progress_line(stage, pct, elapsed_ms, detail);
 
         let stderr = io::stderr();
         let mut handle = stderr.lock();

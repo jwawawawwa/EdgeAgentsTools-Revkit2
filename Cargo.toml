@@ -1,8 +1,8 @@
 [package]
 name = "edgetools-revkit2-rs"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "High-performance, zero-dependency, auditable, progress-streaming Rust binary triage & RE/CTF static analysis engine for EdgeAgentsTools"
+description = "High-performance, pure-Rust, auditable, progress-streaming multi-format binary triage & RE/CTF static analysis engine for EdgeAgentsTools"
 license = "MIT"
 
 [lib]
@@ -18,8 +18,9 @@ name = "edgetools-revkit2-gui"
 path = "src/bin/gui.rs"
 
 [dependencies]
-# Zero external dependencies: 100% pure Rust stdlib for ultra-fast builds,
-# minimal static binary footprint, <25MB RSS, and a fully auditable supply chain.
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "intel"] }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+object = { version = "0.36", default-features = false, features = ["read_core", "pe", "elf", "macho", "archive", "std"] }
 
 [profile.release]
 opt-level = "z"
