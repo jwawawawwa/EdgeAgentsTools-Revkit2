@@ -38,7 +38,7 @@ fn detect_streaming_container<R: Read + Seek>(
         .seek(SeekFrom::Start(0))
         .map_err(|e| format!("failed seeking file start: {}", e))?;
     let mut head = [0u8; 16];
-    let peek_len = (file_len as usize).min(head.len());
+    let peek_len = file_len.min(head.len() as u64) as usize;
     reader
         .read_exact(&mut head[..peek_len])
         .map_err(|e| format!("failed peeking file header: {}", e))?;
@@ -297,9 +297,9 @@ pub fn resolve_target_payload(
 
         file.seek(SeekFrom::Start(0))
             .map_err(|e| format!("failed seeking input file '{}': {}", file_path.display(), e))?;
-        let mut data = Vec::with_capacity((file_len as usize).min(16 * 1024 * 1024));
+        let mut data = Vec::with_capacity(file_len.min(16 * 1024 * 1024) as usize);
         file.by_ref()
-            .take(max_input_bytes + 1)
+            .take(max_input_bytes.saturating_add(1))
             .read_to_end(&mut data)
             .map_err(|e| format!("failed reading input file '{}': {}", file_path.display(), e))?;
         if (data.len() as u64) > max_input_bytes {
