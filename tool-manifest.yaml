@@ -10,7 +10,7 @@ metadata:
   repository: https://github.com/jwawawawwa/EdgeAgentsTools-Revkit2
 runtime:
   protocol: cli-json
-  image: ghcr.io/edgetools/edgetools-revkit2-rs@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  image: ghcr.io/jwawawawwa/edgetools-revkit2-rs@sha256:ec1e32f21758d67a870184da43fd8fa1c8b30222ef8ed100be3e9fd3eeec64fa
   keepWarm: false
   entrypoint:
     - /usr/local/bin/edgetools-revkit2-rs
