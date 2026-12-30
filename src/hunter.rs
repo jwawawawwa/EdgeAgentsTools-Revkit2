@@ -197,25 +197,45 @@ fn hunt_encoded_strings(data: &[u8]) -> Vec<DecodedHit> {
                     }
                 }
 
-                // Base64 candidate (len >= 16, multiple of 4, valid b64 alphabet, contains mixed case/digits)
+                // Base64 / URL-safe Base64 candidate (len >= 16, optional missing '=' padding)
                 if slice.len() >= 16
-                    && slice.len() % 4 == 0
+                    && slice.len() % 4 != 1
                     && slice.iter().all(|&b| is_b64_char(b))
                     && (slice.ends_with(b"=")
                         || (slice.iter().any(|b| b.is_ascii_uppercase())
                             && slice.iter().any(|b| b.is_ascii_lowercase())
                             && slice.iter().any(|b| b.is_ascii_digit())))
                 {
-                    if let Some(decoded) = decode_base64_printable(slice) {
-                        if is_high_confidence_text(&decoded) && seen.insert(decoded.clone()) {
-                            hits.push(DecodedHit {
-                                encoding: "base64".to_string(),
-                                offset: start as u64,
-                                key: None,
-                                raw_preview: preview_slice(slice, 48),
-                                decoded,
-                            });
-                            continue;
+                    if let Some(raw_bytes) = decode_base64_raw(slice) {
+                        if raw_bytes.len() >= 6 {
+                            let direct_ok = bytes_to_printable_text(&raw_bytes)
+                                .filter(|d| is_high_confidence_text(d));
+                            if let Some(decoded) = direct_ok {
+                                if seen.insert(decoded.clone()) {
+                                    hits.push(DecodedHit {
+                                        encoding: "base64".to_string(),
+                                        offset: start as u64,
+                                        key: None,
+                                        raw_preview: preview_slice(slice, 48),
+                                        decoded,
+                                    });
+                                    continue;
+                                }
+                            } else if raw_bytes.len() >= 8 {
+                                // Secondary decode: Base64 -> 1-byte XOR flag crib (e.g. challenge1.exe)
+                                for xh in hunt_single_byte_xor(&raw_bytes) {
+                                    if seen.insert(xh.decoded.clone()) {
+                                        hits.push(DecodedHit {
+                                            encoding: "base64+xor_1byte".to_string(),
+                                            offset: start as u64,
+                                            key: xh.key,
+                                            raw_preview: preview_slice(slice, 48),
+                                            decoded: xh.decoded,
+                                        });
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -387,9 +407,26 @@ fn b64_val(b: u8) -> Option<u8> {
     }
 }
 
-fn decode_base64_printable(input: &[u8]) -> Option<String> {
-    let mut out = Vec::with_capacity((input.len() * 3) / 4);
-    for chunk in input.chunks_exact(4) {
+fn decode_base64_raw(input: &[u8]) -> Option<Vec<u8>> {
+    if input.len() < 8 || input.len() % 4 == 1 {
+        return None;
+    }
+    let rem = input.len() % 4;
+    let owned;
+    let buf: &[u8] = if rem == 0 {
+        input
+    } else {
+        let mut tmp = input.to_vec();
+        tmp.resize(input.len() + (4 - rem), b'=');
+        owned = tmp;
+        &owned
+    };
+    let mut out = Vec::with_capacity((buf.len() * 3) / 4);
+    for (ci, chunk) in buf.chunks_exact(4).enumerate() {
+        let is_last = ci + 1 == buf.len() / 4;
+        if chunk[0] == b'=' || chunk[1] == b'=' {
+            return None;
+        }
         let a = b64_val(chunk[0])?;
         let b = b64_val(chunk[1])?;
         out.push((a << 2) | (b >> 4));
@@ -399,9 +436,17 @@ fn decode_base64_printable(input: &[u8]) -> Option<String> {
             if chunk[3] != b'=' {
                 let d = b64_val(chunk[3])?;
                 out.push((c << 6) | d);
+            } else if !is_last {
+                return None;
             }
+        } else if chunk[3] != b'=' || !is_last {
+            return None;
         }
     }
+    Some(out)
+}
+
+fn bytes_to_printable_text(out: &[u8]) -> Option<String> {
     if out.len() < 6 {
         return None;
     }
@@ -409,10 +454,16 @@ fn decode_base64_printable(input: &[u8]) -> Option<String> {
         .iter()
         .all(|&b| (0x20..=0x7e).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t'))
     {
-        Some(String::from_utf8_lossy(&out).trim().to_string())
+        Some(String::from_utf8_lossy(out).trim().to_string())
     } else {
         None
     }
+}
+
+#[allow(dead_code)]
+fn decode_base64_printable(input: &[u8]) -> Option<String> {
+    let out = decode_base64_raw(input)?;
+    bytes_to_printable_text(&out)
 }
 
 fn decode_hex_printable(input: &[u8]) -> Option<String> {
@@ -498,6 +549,30 @@ mod tests {
                 .any(|h| h.key == Some(0x55) && h.decoded == "PDSCTF{Wow_You_Are_ASM_Master}"),
             "hits: {:?}",
             hits
+        );
+    }
+
+    #[test]
+    fn decodes_base64_then_xor_and_unpadded_urlsafe_base64() {
+        // challenge1.exe: base64(xor("flag{xor_base64_easy}", 0x12))
+        let buf = b"\x00dH5zdWlqfWBNcHNhdyQmTXdzYWtv\x00".to_vec();
+        let hits = hunt_encoded_strings(&buf);
+        assert!(
+            hits.iter().any(|h| h.encoding == "base64+xor_1byte"
+                && h.key == Some(0x12)
+                && h.decoded == "flag{xor_base64_easy}"),
+            "hits: {:?}",
+            hits
+        );
+        // Unpadded URL-safe Base64 of "flag{urlsafe_b64_ok}" -> "ZmxhZ3t1cmxzYWZlX2I2NF9va30"
+        let buf2 = b"\x00ZmxhZ3t1cmxzYWZlX2I2NF9va30\x00".to_vec();
+        let hits2 = hunt_encoded_strings(&buf2);
+        assert!(
+            hits2
+                .iter()
+                .any(|h| h.encoding == "base64" && h.decoded == "flag{urlsafe_b64_ok}"),
+            "hits2: {:?}",
+            hits2
         );
     }
 }

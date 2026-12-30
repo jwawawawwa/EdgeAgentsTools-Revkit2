@@ -2,11 +2,11 @@ apiVersion: edgetools.io/v1alpha1
 kind: ToolManifest
 metadata:
   id: edgetools-revkit2-rs
-  version: "0.3.1"
+  version: "0.4.0"
   title: "RevKit2 Multi-Format Agent-First Static Analysis Engine"
-  summary: "Zero-dependency, pure-fact static reverse-engineering engine for PE/ELF/Mach-O/WASM, Python (.pyc/PyInstaller), Java (.class/.jar), and Android (.apk/AXML/.dex/.so). Provides 5 bounded actions (triage, disasm, xrefs, query, bytes), up to 3-hop '::' nested member recursion, one-shot inline mainDisasm (<=60 lines), section-aware smart strings, and deterministic compact JSON stdout (<=16 KiB). Static-only boundary: does NOT execute binaries, emulate code, run symbolic execution/SMT solving, or access the network."
+  summary: "Zero-dependency, pure-fact static reverse-engineering engine for PE/ELF/Mach-O/WASM, Python (.pyc 3.7–3.14 / PyInstaller), Java (.class/.jar), and Android (.apk/AXML/.dex/.so). Provides 5 bounded actions (triage, disasm incl. WASM bytecode, xrefs, query, bytes), up to 3-hop '::' nested member recursion, auto-decoding (Base64 / URL-safe Base64 / Base64+XOR / Hex / ROT13 / 1-byte XOR), stripped function discovery, UTF-8 strings, and deterministic compact JSON stdout (<=16 KiB)."
   channel: official-open-source
-  license: MIT
+  license: GPL-3.0-or-later
   repository: https://github.com/jwawawawwa/EdgeAgentsTools-Revkit2
 runtime:
   protocol: cli-json

@@ -655,8 +655,35 @@ fn py_opname_313(op: u8) -> Option<&'static str> {
     Some(s)
 }
 
+fn py_opname_37(op: u8) -> Option<&'static str> {
+    match op {
+        80 => Some("BREAK_LOOP"),
+        81 => Some("WITH_CLEANUP_START"),
+        82 => Some("WITH_CLEANUP_FINISH"),
+        83 => Some("RETURN_VALUE"),
+        84 => Some("IMPORT_STAR"),
+        85 => Some("SETUP_ANNOTATIONS"),
+        86 => Some("YIELD_VALUE"),
+        87 => Some("POP_BLOCK"),
+        88 => Some("END_FINALLY"),
+        89 => Some("POP_EXCEPT"),
+        119 => Some("CONTINUE_LOOP"),
+        120 => Some("SETUP_LOOP"),
+        121 => Some("SETUP_EXCEPT"),
+        122 => Some("SETUP_FINALLY"),
+        149 => Some("BUILD_LIST_UNPACK"),
+        150 => Some("BUILD_MAP_UNPACK"),
+        151 => Some("BUILD_MAP_UNPACK_WITH_CALL"),
+        152 => Some("BUILD_TUPLE_UNPACK"),
+        153 => Some("BUILD_SET_UNPACK"),
+        158 => Some("BUILD_TUPLE_UNPACK_WITH_CALL"),
+        _ => py_opname_38_310(8, op),
+    }
+}
+
 fn py_opname(minor: u8, op: u8) -> Option<&'static str> {
     match minor {
+        7 => py_opname_37(op),
         8..=10 => py_opname_38_310(minor, op),
         11 => py_opname_311(op),
         12 => py_opname_312(op),
@@ -687,8 +714,8 @@ fn format_py_const(
         }
         PyConstSummary::Code(name) => format!("<code {}>", name),
         PyConstSummary::Tuple(items) => {
-            let preview: Vec<&str> = items.iter().take(6).map(String::as_str).collect();
-            if items.len() > 6 {
+            let preview: Vec<&str> = items.iter().take(48).map(String::as_str).collect();
+            if items.len() > 48 {
                 format!("({}, ...)", preview.join(", "))
             } else {
                 format!("({})", preview.join(", "))
@@ -732,7 +759,7 @@ pub fn disasm_python_code(
     };
 
     let minor = match python_minor {
-        Some(m @ 8..=13) => m,
+        Some(m @ 7..=13) => m,
         other => {
             let arch = match other {
                 Some(m) => format!("cpython-3.{}", m),
@@ -902,10 +929,10 @@ pub fn disasm_python_code(
             }
             "COMPARE_OP" => {
                 let (idx, wrap_bool) = match minor {
-                    8..=11 => (arg, false),
+                    7..=11 => (arg, false),
                     _ => (arg >> 5, (arg & 16) != 0),
                 };
-                let table: &[&str] = if minor == 8 { &PY_CMP_OP_38 } else { &PY_CMP_OP };
+                let table: &[&str] = if minor <= 8 { &PY_CMP_OP_38 } else { &PY_CMP_OP };
                 if let Some(&cmp_s) = table.get(idx) {
                     comment = Some(if wrap_bool {
                         format!("bool({})", cmp_s)
@@ -913,11 +940,38 @@ pub fn disasm_python_code(
                         cmp_s.to_string()
                     });
                 }
+                if !callable_stack.is_empty() {
+                    callable_stack.pop();
+                }
+                if let Some(last) = callable_stack.last_mut() {
+                    *last = None;
+                }
             }
             "BINARY_OP" => {
                 if let Some(&op_s) = PY_NB_OPS.get(arg) {
                     comment = Some(op_s.to_string());
                 }
+                if !callable_stack.is_empty() {
+                    callable_stack.pop();
+                }
+                if let Some(last) = callable_stack.last_mut() {
+                    *last = None;
+                }
+            }
+            "BINARY_ADD" | "BINARY_SUBTRACT" | "BINARY_MULTIPLY" | "BINARY_MODULO"
+            | "BINARY_POWER" | "BINARY_FLOOR_DIVIDE" | "BINARY_TRUE_DIVIDE"
+            | "BINARY_LSHIFT" | "BINARY_RSHIFT" | "BINARY_AND" | "BINARY_XOR"
+            | "BINARY_OR" | "BINARY_SUBSCR" | "BINARY_MATRIX_MULTIPLY"
+            | "IS_OP" | "CONTAINS_OP" => {
+                if !callable_stack.is_empty() {
+                    callable_stack.pop();
+                }
+                if let Some(last) = callable_stack.last_mut() {
+                    *last = None;
+                }
+            }
+            "PUSH_NULL" => {
+                // In Python 3.11+, `PUSH_NULL` precedes a callable or follows LOAD_GLOBAL.
             }
             "CALL" | "CALL_FUNCTION" | "CALL_METHOD" | "CALL_KW" | "CALL_FUNCTION_KW"
             | "CALL_FUNCTION_EX" => {
@@ -2245,12 +2299,298 @@ pub fn disasm_dalvik_code(
     let truncated = lines.len() >= cap && pc < insns_u16.len();
     let cfg = compute_cfg_summary(&steps, callees, refs_strings, has_loop);
 
-    DisasmResult {
+        DisasmResult {
         arch: "dalvik".to_string(),
         start_va: Some(0),
         symbol: None,
         lines,
         cfg,
+        truncated,
+        note: None,
+    }
+}
+
+// ============================================================================
+// WebAssembly (WASM) Core Bytecode Disassembler
+// ============================================================================
+
+fn wasm_uleb32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
+    let mut out = 0u32;
+    let mut shift = 0u32;
+    for _ in 0..5 {
+        let b = *bytes.get(*pos)?;
+        *pos += 1;
+        out |= u32::from(b & 0x7f).checked_shl(shift)?;
+        if (b & 0x80) == 0 {
+            return Some(out);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn wasm_sleb64(bytes: &[u8], pos: &mut usize) -> Option<i64> {
+    let mut out = 0i64;
+    let mut shift = 0u32;
+    let mut b;
+    loop {
+        b = *bytes.get(*pos)?;
+        *pos += 1;
+        if shift < 64 {
+            out |= i64::from(b & 0x7f) << shift;
+        }
+        shift += 7;
+        if (b & 0x80) == 0 {
+            break;
+        }
+        if shift >= 70 {
+            return None;
+        }
+    }
+    if shift < 64 && (b & 0x40) != 0 {
+        out |= !0i64 << shift;
+    }
+    Some(out)
+}
+
+fn wasm_valtype(b: u8) -> &'static str {
+    match b {
+        0x7f => "i32",
+        0x7e => "i64",
+        0x7d => "f32",
+        0x7c => "f64",
+        0x7b => "v128",
+        0x70 => "funcref",
+        0x6f => "externref",
+        0x40 => "void",
+        _ => "?",
+    }
+}
+
+pub fn disasm_wasm_function(
+    rich: &crate::formats::wasm::WasmRichInfo,
+    func_idx: u32,
+    max_insns: usize,
+) -> DisasmResult {
+    let cap = max_insns.min(MAX_DISASM_INSNS);
+    let sym_map: std::collections::BTreeMap<u32, String> = {
+        let mut m = std::collections::BTreeMap::new();
+        for (idx, name) in &rich.func_names {
+            m.insert(*idx, name.clone());
+        }
+        for (name, kind, idx) in &rich.exports {
+            if kind == "func" {
+                m.entry(*idx).or_insert_with(|| name.clone());
+            }
+        }
+        m
+    };
+    let symbol = sym_map
+        .get(&func_idx)
+        .cloned()
+        .or_else(|| Some(format!("func_{}", func_idx)));
+
+    let Some((_, body)) = rich.code_bodies.iter().find(|(idx, _)| *idx == func_idx) else {
+        return DisasmResult {
+            arch: "wasm32".to_string(),
+            start_va: Some(u64::from(func_idx)),
+            symbol,
+            lines: Vec::new(),
+            cfg: CfgSummary::default(),
+            truncated: false,
+            note: Some(format!("function index {} has no local code body (may be imported)", func_idx)),
+        };
+    };
+
+    let mut pos = 0usize;
+    let mut lines = Vec::new();
+    let mut callees = BTreeSet::new();
+    let mut blocks = 1usize;
+    let mut has_loop = false;
+
+    if let Some(local_groups) = wasm_uleb32(body, &mut pos) {
+        let mut decls = Vec::new();
+        for _ in 0..local_groups.min(64) {
+            let Some(cnt) = wasm_uleb32(body, &mut pos) else { break };
+            let Some(&vt) = body.get(pos) else { break };
+            pos += 1;
+            decls.push(format!("{}x {}", cnt, wasm_valtype(vt)));
+        }
+        if !decls.is_empty() {
+            lines.push(format!("; locals: {}", decls.join(", ")));
+        }
+    }
+
+    let mut depth = 0usize;
+    while pos < body.len() && lines.len() < cap {
+        let pc = pos;
+        let op = body[pos];
+        pos += 1;
+        let pad = "  ".repeat(depth.min(8));
+        let text = match op {
+            0x00 => "unreachable".to_string(),
+            0x01 => "nop".to_string(),
+            0x02 => {
+                blocks += 1;
+                let bt = body.get(pos).copied().unwrap_or(0x40);
+                pos = (pos + 1).min(body.len());
+                let s = format!("block {}", wasm_valtype(bt));
+                depth += 1;
+                s
+            }
+            0x03 => {
+                blocks += 1;
+                has_loop = true;
+                let bt = body.get(pos).copied().unwrap_or(0x40);
+                pos = (pos + 1).min(body.len());
+                let s = format!("loop {}", wasm_valtype(bt));
+                depth += 1;
+                s
+            }
+            0x04 => {
+                blocks += 1;
+                let bt = body.get(pos).copied().unwrap_or(0x40);
+                pos = (pos + 1).min(body.len());
+                let s = format!("if {}", wasm_valtype(bt));
+                depth += 1;
+                s
+            }
+            0x05 => {
+                depth = depth.saturating_sub(1);
+                let s = "else".to_string();
+                depth += 1;
+                s
+            }
+            0x0b => {
+                depth = depth.saturating_sub(1);
+                "end".to_string()
+            }
+            0x0c => format!("br {}", wasm_uleb32(body, &mut pos).unwrap_or(0)),
+            0x0d => format!("br_if {}", wasm_uleb32(body, &mut pos).unwrap_or(0)),
+            0x0e => {
+                let cnt = wasm_uleb32(body, &mut pos).unwrap_or(0);
+                let mut tgts = Vec::new();
+                for _ in 0..cnt.min(32) {
+                    tgts.push(wasm_uleb32(body, &mut pos).unwrap_or(0).to_string());
+                }
+                let def = wasm_uleb32(body, &mut pos).unwrap_or(0);
+                format!("br_table [{}] {}", tgts.join(", "), def)
+            }
+            0x0f => "return".to_string(),
+            0x10 => {
+                let idx = wasm_uleb32(body, &mut pos).unwrap_or(0);
+                let name = sym_map
+                    .get(&idx)
+                    .cloned()
+                    .unwrap_or_else(|| format!("func_{}", idx));
+                callees.insert(name.clone());
+                format!("call {} ; {}", idx, name)
+            }
+            0x11 => {
+                let type_idx = wasm_uleb32(body, &mut pos).unwrap_or(0);
+                let table_idx = wasm_uleb32(body, &mut pos).unwrap_or(0);
+                format!("call_indirect type={} table={}", type_idx, table_idx)
+            }
+            0x1a => "drop".to_string(),
+            0x1b => "select".to_string(),
+            0x20 => format!("local.get {}", wasm_uleb32(body, &mut pos).unwrap_or(0)),
+            0x21 => format!("local.set {}", wasm_uleb32(body, &mut pos).unwrap_or(0)),
+            0x22 => format!("local.tee {}", wasm_uleb32(body, &mut pos).unwrap_or(0)),
+            0x23 => format!("global.get {}", wasm_uleb32(body, &mut pos).unwrap_or(0)),
+            0x24 => format!("global.set {}", wasm_uleb32(body, &mut pos).unwrap_or(0)),
+            0x28..=0x3e => {
+                let align = wasm_uleb32(body, &mut pos).unwrap_or(0);
+                let offset = wasm_uleb32(body, &mut pos).unwrap_or(0);
+                let mnem = match op {
+                    0x28 => "i32.load", 0x29 => "i64.load", 0x2a => "f32.load", 0x2b => "f64.load",
+                    0x2c => "i32.load8_s", 0x2d => "i32.load8_u", 0x2e => "i32.load16_s", 0x2f => "i32.load16_u",
+                    0x30 => "i64.load8_s", 0x31 => "i64.load8_u", 0x32 => "i64.load16_s", 0x33 => "i64.load16_u",
+                    0x34 => "i64.load32_s", 0x35 => "i64.load32_u",
+                    0x36 => "i32.store", 0x37 => "i64.store", 0x38 => "f32.store", 0x39 => "f64.store",
+                    0x3a => "i32.store8", 0x3b => "i32.store16",
+                    0x3c => "i64.store8", 0x3d => "i64.store16", 0x3e => "i64.store32",
+                    _ => "mem",
+                };
+                format!("{} offset=0x{:x} align={}", mnem, offset, align)
+            }
+            0x3f => {
+                let _ = body.get(pos);
+                pos = (pos + 1).min(body.len());
+                "memory.size".to_string()
+            }
+            0x40 => {
+                let _ = body.get(pos);
+                pos = (pos + 1).min(body.len());
+                "memory.grow".to_string()
+            }
+            0x41 => {
+                let v = wasm_sleb64(body, &mut pos).unwrap_or(0) as i32;
+                format!("i32.const 0x{:x} ({})", v as u32, v)
+            }
+            0x42 => {
+                let v = wasm_sleb64(body, &mut pos).unwrap_or(0);
+                format!("i64.const 0x{:x} ({})", v as u64, v)
+            }
+            0x43 => {
+                pos = pos.saturating_add(4).min(body.len());
+                "f32.const".to_string()
+            }
+            0x44 => {
+                pos = pos.saturating_add(8).min(body.len());
+                "f64.const".to_string()
+            }
+            0x45 => "i32.eqz".to_string(), 0x46 => "i32.eq".to_string(), 0x47 => "i32.ne".to_string(),
+            0x48 => "i32.lt_s".to_string(), 0x49 => "i32.lt_u".to_string(), 0x4a => "i32.gt_s".to_string(),
+            0x4b => "i32.gt_u".to_string(), 0x4c => "i32.le_s".to_string(), 0x4d => "i32.le_u".to_string(),
+            0x4e => "i32.ge_s".to_string(), 0x4f => "i32.ge_u".to_string(),
+            0x50 => "i64.eqz".to_string(), 0x51 => "i64.eq".to_string(), 0x52 => "i64.ne".to_string(),
+            0x53 => "i64.lt_s".to_string(), 0x54 => "i64.lt_u".to_string(), 0x55 => "i64.gt_s".to_string(),
+            0x56 => "i64.gt_u".to_string(), 0x57 => "i64.le_s".to_string(), 0x58 => "i64.le_u".to_string(),
+            0x59 => "i64.ge_s".to_string(), 0x5a => "i64.ge_u".to_string(),
+            0x67 => "i32.clz".to_string(), 0x68 => "i32.ctz".to_string(), 0x69 => "i32.popcnt".to_string(),
+            0x6a => "i32.add".to_string(), 0x6b => "i32.sub".to_string(), 0x6c => "i32.mul".to_string(),
+            0x6d => "i32.div_s".to_string(), 0x6e => "i32.div_u".to_string(), 0x6f => "i32.rem_s".to_string(),
+            0x70 => "i32.rem_u".to_string(), 0x71 => "i32.and".to_string(), 0x72 => "i32.or".to_string(),
+            0x73 => "i32.xor".to_string(), 0x74 => "i32.shl".to_string(), 0x75 => "i32.shr_s".to_string(),
+            0x76 => "i32.shr_u".to_string(), 0x77 => "i32.rotl".to_string(), 0x78 => "i32.rotr".to_string(),
+            0x7c => "i64.add".to_string(), 0x7d => "i64.sub".to_string(), 0x7e => "i64.mul".to_string(),
+            0x7f => "i64.div_s".to_string(), 0x80 => "i64.div_u".to_string(), 0x81 => "i64.rem_s".to_string(),
+            0x82 => "i64.rem_u".to_string(), 0x83 => "i64.and".to_string(), 0x84 => "i64.or".to_string(),
+            0x85 => "i64.xor".to_string(), 0x86 => "i64.shl".to_string(), 0x87 => "i64.shr_s".to_string(),
+            0x88 => "i64.shr_u".to_string(), 0x89 => "i64.rotl".to_string(), 0x8a => "i64.rotr".to_string(),
+            0xa7 => "i32.wrap_i64".to_string(),
+            0xac => "i64.extend_i32_s".to_string(),
+            0xad => "i64.extend_i32_u".to_string(),
+            0xc0 => "i32.extend8_s".to_string(),
+            0xc1 => "i32.extend16_s".to_string(),
+            0xfc => {
+                let sub = wasm_uleb32(body, &mut pos).unwrap_or(0);
+                format!("misc_0xfc {}", sub)
+            }
+            other => format!(".op 0x{:02x}", other),
+        };
+        let eff_pad = if matches!(op, 0x05 | 0x0b) {
+            "  ".repeat(depth.min(8))
+        } else if matches!(op, 0x02 | 0x03 | 0x04) {
+            "  ".repeat(depth.saturating_sub(1).min(8))
+        } else {
+            pad
+        };
+        lines.push(format!("0x{:04x}: {}{}", pc, eff_pad, text));
+    }
+
+    let truncated = lines.len() >= cap && pos < body.len();
+    DisasmResult {
+        arch: "wasm32".to_string(),
+        start_va: Some(u64::from(func_idx)),
+        symbol,
+        lines,
+        cfg: CfgSummary {
+            blocks,
+            callees: callees.into_iter().collect(),
+            refs_strings: Vec::new(),
+            has_loop,
+        },
         truncated,
         note: None,
     }

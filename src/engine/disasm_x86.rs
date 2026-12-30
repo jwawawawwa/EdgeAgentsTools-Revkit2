@@ -841,6 +841,9 @@ pub fn detect_x86_main_candidate(
                 if matches!(flow, X86Flow::Call | X86Flow::IndirectCall) {
                     if let Some(target) = extract_x86_call_target(&instr) {
                         if let Some(&sym_name) = sym_by_va.get(&target) {
+                            if matches!(sym_name, "main" | "_main" | "wmain" | "_wmain") {
+                                return Some((target, "high".to_string(), "crt_call_main".to_string()));
+                            }
                             if is_libc_start_main_symbol(sym_name) {
                                 let cand = if bits == 64 {
                                     last_rdi_cand.or(last_push_imm)
@@ -920,6 +923,117 @@ pub fn detect_x86_main_candidate(
     }
 
     None
+}
+
+/// Scans executable sections for unique direct `call` targets inside code sections,
+/// skipping `add [rsp/esp], imm; ret` anti-disasm trampolines, tagging targets with
+/// their own section name, and estimating sizes from sorted starts / section ends.
+pub(crate) fn scan_stripped_x86_call_targets(
+    data: &[u8],
+    info: &crate::formats::native::NativeRichInfo,
+    max_targets: usize,
+) -> Vec<crate::engine::model::RichSymbol> {
+    let bits = u32::from(info.bitness);
+    if bits != 32 && bits != 64 {
+        return Vec::new();
+    }
+    let exec_ranges: Vec<(u64, u64, &str)> = info
+        .sections
+        .iter()
+        .filter(|s| s.is_code && s.va != 0 && s.size > 0)
+        .map(|s| {
+            let span = s.virtual_size.max(s.size);
+            (s.va, s.va.saturating_add(span), s.name.as_str())
+        })
+        .collect();
+    if exec_ranges.is_empty() {
+        return Vec::new();
+    }
+    let target_sec = |va: u64| -> Option<(&str, u64)> {
+        exec_ranges
+            .iter()
+            .find(|&&(lo, hi, _)| va >= lo && va < hi)
+            .map(|&(_, hi, n)| (n, hi))
+    };
+    let is_trampoline_stub = |va: u64| -> bool {
+        let Some(sec) = info.sections.iter().find(|s| {
+            s.is_code && s.va != 0 && s.size > 0 && va >= s.va && va < s.va.saturating_add(s.size)
+        }) else {
+            return false;
+        };
+        let off = sec.offset.saturating_add(va - sec.va) as usize;
+        match_add_sp_ret_delta(data, off).is_some()
+    };
+
+    let mut seen: BTreeSet<u64> = BTreeSet::new();
+    let mut hits: Vec<(u64, String, u64)> = Vec::new();
+    for sec in &info.sections {
+        if !sec.is_code || sec.va == 0 || sec.size == 0 {
+            continue;
+        }
+        let start = sec.offset as usize;
+        let max_scan = (sec.size as usize).min(2 * 1024 * 1024);
+        let Some(end) = start.checked_add(max_scan) else {
+            continue;
+        };
+        if end > data.len() {
+            continue;
+        }
+        let mut decoder = Decoder::with_ip(bits, &data[start..end], sec.va, DecoderOptions::NONE);
+        for insn in decoder.iter() {
+            if insn.mnemonic() == Mnemonic::Call {
+                let tgt = insn.near_branch_target();
+                if tgt != 0 {
+                    if let Some((tsec, sec_end)) = target_sec(tgt) {
+                        if !is_trampoline_stub(tgt) && seen.insert(tgt) {
+                            hits.push((tgt, tsec.to_string(), sec_end));
+                            if hits.len() >= max_targets {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if hits.len() >= max_targets {
+            break;
+        }
+    }
+    if info.entry_va != 0 {
+        if let Some((tsec, sec_end)) = target_sec(info.entry_va) {
+            if seen.insert(info.entry_va) {
+                hits.push((info.entry_va, tsec.to_string(), sec_end));
+            }
+        }
+    }
+
+    hits.sort_by_key(|h| h.0);
+    let mut out = Vec::with_capacity(hits.len());
+    for i in 0..hits.len() {
+        let (va, ref sec_name, sec_end) = hits[i];
+        let next_same_sec = hits
+            .get(i + 1)
+            .filter(|n| n.1 == *sec_name)
+            .map(|n| n.0)
+            .unwrap_or(sec_end);
+        let size = next_same_sec.min(sec_end).saturating_sub(va);
+        let offset = info.sections.iter().find_map(|s| {
+            let span = s.virtual_size.max(s.size);
+            (va >= s.va && va < s.va.saturating_add(span) && (va - s.va) < s.size)
+                .then_some(s.offset.saturating_add(va - s.va))
+        });
+        out.push(crate::engine::model::RichSymbol {
+            name: format!("sub_{:x}", va),
+            va,
+            rva: va.saturating_sub(info.image_base),
+            offset,
+            size,
+            kind: "call_target".to_string(),
+            section: Some(sec_name.clone()),
+            is_user: true,
+        });
+    }
+    out
 }
 
 #[cfg(test)]

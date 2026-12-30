@@ -30,7 +30,7 @@ use crate::formats::native::{
     is_fat_macho, list_fat_slices, offset_to_va, parse_native_rich, va_to_offset, MachoFatSlice,
     NativeRichInfo,
 };
-use crate::formats::pyc::{is_pyc_magic, parse_pyc_rich, PyCodeObject, PycRichInfo};
+use crate::formats::pyc::{is_pyc_magic, parse_headerless_pyc_code, parse_pyc_rich, PyCodeObject, PycRichInfo};
 use crate::formats::pyinstaller::{
     detect_and_parse_pyinstaller, extract_pyi_entry, list_pyz_modules, PyiRichInfo,
 };
@@ -362,7 +362,8 @@ fn inspect_pyinstaller_stream<R: Read + Seek>(
         if let Some(main_name) = info.main_scripts.first().cloned() {
             if let Ok(bytes) = extract_pyi_entry(reader, &info, &main_name, MAX_MEMBER_DECOMPRESS_BYTES)
             {
-                main_pyc_rich = parse_pyc_rich(&bytes);
+                main_pyc_rich = parse_pyc_rich(&bytes)
+                    .or_else(|| parse_headerless_pyc_code(&bytes, None));
                 main_pyc_bytes = Some(bytes);
                 main_pyc_name = Some(main_name);
             }
@@ -500,6 +501,13 @@ pub(crate) fn inspect_target(
                 data: data.clone(),
             });
         }
+    }
+
+    if let Some(rich) = parse_headerless_pyc_code(data, None) {
+        return Ok(InspectedTarget::Pyc {
+            rich,
+            data: data.clone(),
+        });
     }
 
     if data.len() >= 12 && &data[0..4] == b"PYZ\x00" {
@@ -758,11 +766,25 @@ fn looks_like_base64_candidate(s: &str) -> bool {
     {
         return false;
     }
+    let mut uniq = [false; 128];
+    let mut uniq_count = 0usize;
+    for &c in b {
+        if c < 128 && !uniq[c as usize] {
+            uniq[c as usize] = true;
+            uniq_count += 1;
+        }
+    }
+    if uniq_count < 6 {
+        return false;
+    }
     let has_upper = b.iter().any(|c| c.is_ascii_uppercase());
     let has_lower = b.iter().any(|c| c.is_ascii_lowercase());
-    let has_digit = b.iter().any(|c| c.is_ascii_digit());
+    let digits = b.iter().filter(|c| c.is_ascii_digit()).count();
     let has_sym = b.iter().any(|c| matches!(c, b'+' | b'/' | b'-' | b'_'));
-    b.ends_with(b"=") || (has_upper && has_lower && (has_digit || has_sym))
+    let ends_pad = b.ends_with(b"=") && b.iter().any(|c| c.is_ascii_alphanumeric());
+    ends_pad
+        || (has_upper && has_lower && has_sym)
+        || (has_upper && has_lower && (digits >= 2 || (digits >= 1 && b.len() >= 24)))
 }
 
 fn looks_like_hex_candidate(s: &str) -> bool {
@@ -866,6 +888,35 @@ fn is_metadata_noise_section(name: &str) -> bool {
     ) || low.starts_with(".note")
 }
 
+fn next_printable_utf8_char(slice: &[u8], pos: usize) -> Option<(char, usize)> {
+    let b0 = *slice.get(pos)?;
+    if (0x20..=0x7e).contains(&b0) {
+        return Some((b0 as char, 1));
+    }
+    let width = if (0xc2..=0xdf).contains(&b0) {
+        2
+    } else if (0xe0..=0xef).contains(&b0) {
+        3
+    } else if (0xf0..=0xf4).contains(&b0) {
+        4
+    } else {
+        return None;
+    };
+    let s = std::str::from_utf8(slice.get(pos..pos + width)?).ok()?;
+    let ch = s.chars().next()?;
+    let ok = matches!(
+        ch,
+        '\u{00a0}'..='\u{00ff}'
+            | '\u{2010}'..='\u{2027}'
+            | '\u{2030}'..='\u{205f}'
+            | '\u{3000}'..='\u{30ff}'
+            | '\u{4e00}'..='\u{9fff}'
+            | '\u{ac00}'..='\u{d7af}'
+            | '\u{ff00}'..='\u{ffef}'
+    );
+    ok.then_some((ch, width))
+}
+
 pub(crate) fn extract_strings_from_slice(
     slice: &[u8],
     base_off: u64,
@@ -879,16 +930,22 @@ pub(crate) fn extract_strings_from_slice(
     let min_l = min_len.max(1);
     const MAX_ONE: usize = 512;
 
-    // 1. ASCII pass
+    // 1. Printable ASCII + common readable UTF-8 (CJK, Kana, Hangul, curly punctuation) pass
     let mut i = 0usize;
     while i < slice.len() && out.len() < max_total {
-        if (0x20..=0x7e).contains(&slice[i]) {
+        if let Some((_, w0)) = next_printable_utf8_char(slice, i) {
             let start = i;
-            i += 1;
-            while i < slice.len() && (0x20..=0x7e).contains(&slice[i]) && (i - start) < MAX_ONE {
-                i += 1;
+            let mut chars = 1usize;
+            i += w0;
+            while i < slice.len() && (i - start) < MAX_ONE {
+                if let Some((_, w)) = next_printable_utf8_char(slice, i) {
+                    i += w;
+                    chars += 1;
+                } else {
+                    break;
+                }
             }
-            if i - start >= min_l {
+            if chars >= min_l {
                 if let Ok(s) = std::str::from_utf8(&slice[start..i]) {
                     let val = s.to_string();
                     let off = base_off.saturating_add(start as u64);
@@ -906,8 +963,12 @@ pub(crate) fn extract_strings_from_slice(
                     }
                 }
             }
-            while i < slice.len() && (0x20..=0x7e).contains(&slice[i]) {
-                i += 1;
+            while i < slice.len() {
+                if let Some((_, w)) = next_printable_utf8_char(slice, i) {
+                    i += w;
+                } else {
+                    break;
+                }
             }
         } else {
             i += 1;
@@ -2113,10 +2174,9 @@ pub(crate) fn run_triage(
             };
 
             let crypto_hits = scan_native_crypto(data, info);
-            let xor_hits = if enable_xor {
-                hunt_patterns(data, true).xor_hits
-            } else {
-                Vec::new()
+            let (decoded_hits, xor_hits) = {
+                let h = hunt_patterns(data, enable_xor);
+                (h.decoded_hits, h.xor_hits)
             };
 
             // Risk computation (clean v0.3 rules — zero false positives)
@@ -2215,6 +2275,10 @@ pub(crate) fn run_triage(
                 risk_score += 5;
                 risk_reasons.push(format!("{} embedded URL(s)", net_urls.len()));
             }
+            if !decoded_hits.is_empty() {
+                risk_score += 10;
+                risk_reasons.push(format!("{} auto-decoded string(s)", decoded_hits.len()));
+            }
             if !xor_hits.is_empty() {
                 risk_score += 15;
                 risk_reasons.push(format!("{} 1-byte XOR decoded string(s)", xor_hits.len()));
@@ -2276,6 +2340,9 @@ pub(crate) fn run_triage(
                     },
                 ),
             ];
+            if !decoded_hits.is_empty() {
+                hl_entries.push(("decodedStrings", xor_hits_to_json(&decoded_hits, 12)));
+            }
             if !xor_hits.is_empty() {
                 hl_entries.push(("xorDecoded", xor_hits_to_json(&xor_hits, 12)));
             }
@@ -3733,14 +3800,17 @@ pub(crate) fn run_triage(
             );
             sort_ranked_strings(&mut strings);
             let crypto_hits = scan_extended_crypto(data, None, 0, None);
-            let xor_hits = if enable_xor {
-                hunt_patterns(data, true).xor_hits
-            } else {
-                Vec::new()
+            let (decoded_hits, xor_hits) = {
+                let h = hunt_patterns(data, enable_xor);
+                (h.decoded_hits, h.xor_hits)
             };
             let ent = shannon_entropy(data);
             let mut risk_score = 0u32;
             let mut risk_reasons = Vec::new();
+            if !decoded_hits.is_empty() {
+                risk_score += 10;
+                risk_reasons.push(format!("{} auto-decoded string(s)", decoded_hits.len()));
+            }
             if !xor_hits.is_empty() {
                 risk_score += 15;
                 risk_reasons.push(format!("{} XOR decoded string(s)", xor_hits.len()));
@@ -3758,6 +3828,9 @@ pub(crate) fn run_triage(
                 ("cryptoConstants", crypto_hits_to_json(&crypto_hits, MAX_TRIAGE_CRYPTO)),
                 ("overlay", JsonValue::Null),
             ];
+            if !decoded_hits.is_empty() {
+                hl.push(("decodedStrings", xor_hits_to_json(&decoded_hits, 12)));
+            }
             if !xor_hits.is_empty() {
                 hl.push(("xorDecoded", xor_hits_to_json(&xor_hits, 12)));
             }

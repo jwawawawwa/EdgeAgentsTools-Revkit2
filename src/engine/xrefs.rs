@@ -93,9 +93,23 @@ fn build_func_ranges(funcs: &[RichSymbol], code_ranges: &[(u64, u64)]) -> Vec<Fu
                 .map(|&(_, e)| e)
                 .unwrap_or_else(|| start.saturating_add(0x10_000));
             let next_start = entries.get(i + 1).map(|e| e.0);
-            match next_start {
+            let inferred = match next_start {
                 Some(ns) if ns > start && ns < sec_end => ns,
                 _ => sec_end,
+            };
+            // Avoid letting zero-sized CRT stubs swallow adjacent static functions
+            let is_crt_stub = matches!(
+                name.as_str(),
+                "frame_dummy"
+                    | "__do_global_dtors_aux"
+                    | "register_tm_clones"
+                    | "deregister_tm_clones"
+                    | "_start"
+            );
+            if is_crt_stub {
+                inferred.min(start.saturating_add(32))
+            } else {
+                inferred
             }
         };
         if end > start {

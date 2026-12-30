@@ -1,4 +1,4 @@
-//! Python .pyc (3.8 - 3.14) header parser and readable constant/name extractor.
+//! Python .pyc (3.7 - 3.14) header parser and readable constant/name extractor.
 
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -13,11 +13,12 @@ pub fn is_pyc_magic(data: &[u8]) -> bool {
         return false;
     }
     let magic = u16::from_le_bytes([data[0], data[1]]);
-    (3400..=3700).contains(&magic)
+    (3390..=3700).contains(&magic)
 }
 
 pub fn pyc_version_label(magic: u16) -> &'static str {
     match magic {
+        3390..=3399 => "Python 3.7",
         3400..=3419 => "Python 3.8",
         3420..=3429 => "Python 3.9",
         3430..=3449 => "Python 3.10",
@@ -127,6 +128,7 @@ const MAX_PYC_STRINGS: usize = 4096;
 
 pub fn pyc_minor_version(magic: u16) -> Option<u8> {
     match magic {
+        3390..=3399 => Some(7),
         3400..=3419 => Some(8),
         3420..=3429 => Some(9),
         3430..=3449 => Some(10),
@@ -140,6 +142,7 @@ pub fn pyc_minor_version(magic: u16) -> Option<u8> {
 
 pub fn default_magic_for_minor(minor: u8) -> u16 {
     match minor {
+        7 => 3394,
         8 => 3413,
         9 => 3425,
         10 => 3439,
@@ -595,7 +598,10 @@ impl<'a> MarshalReader<'a> {
 
     fn read_code_object(&mut self, depth: usize) -> Option<Rc<MarshalValue>> {
         let argcount = self.read_u32_le()?;
-        let _posonlyargcount = self.read_u32_le()?;
+        // Python 3.7 has no `posonlyargcount` field before `kwonlyargcount`.
+        if self.python_minor != Some(7) {
+            let _posonlyargcount = self.read_u32_le()?;
+        }
         let _kwonlyargcount = self.read_u32_le()?;
 
         let is_311_plus = self.detect_311_code_layout();
@@ -937,4 +943,28 @@ pub fn parse_pyc_rich(data: &[u8]) -> Option<PycRichInfo> {
     info.python_minor = python_minor;
     info.version_label = version_label;
     Some(info)
+}
+
+/// Parses a headerless raw marshalled Python code object (e.g., PyInstaller `pyi_main.pyc`
+/// starting with `0xE3` or `0x63`). Probes Python 3.11+, 3.8–3.10, and 3.7 layouts strictly.
+pub fn parse_headerless_pyc_code(data: &[u8], hinted_minor: Option<u8>) -> Option<PycRichInfo> {
+    let first = *data.first()?;
+    if data.len() < 32 || (first & 0x7f) != b'c' {
+        return None;
+    }
+    let candidates: Vec<u8> = match hinted_minor {
+        Some(m) => vec![m],
+        None => vec![11, 8, 7],
+    };
+    for minor in candidates {
+        let info = parse_marshal_code_only(data, Some(minor));
+        if info.warnings.is_empty() {
+            if let Some(ref root) = info.root {
+                if !root.bytecode.is_empty() && !root.name.is_empty() {
+                    return Some(info);
+                }
+            }
+        }
+    }
+    None
 }

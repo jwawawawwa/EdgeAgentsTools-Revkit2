@@ -47,9 +47,9 @@ fn u32_be(d: &[u8], off: usize) -> Option<u32> {
 }
 
 fn pyi_version_to_minor(python_version: u32) -> Option<u8> {
-    if (308..=399).contains(&python_version) {
+    if (307..=399).contains(&python_version) {
         Some((python_version - 300) as u8)
-    } else if (38..=39).contains(&python_version) {
+    } else if (37..=39).contains(&python_version) {
         Some((python_version - 30) as u8)
     } else {
         None
@@ -64,7 +64,7 @@ fn build_pyc_header_from_pyvers(python_version: u32, fallback_magic: Option<&[u8
             let bytes = fallback_magic?;
             if bytes.len() >= 4 && bytes[2] == 0x0d && bytes[3] == 0x0a {
                 let m = u16::from_le_bytes([bytes[0], bytes[1]]);
-                if pyc_minor_version(m).is_some() || (3400..=3700).contains(&m) {
+                if pyc_minor_version(m).is_some() || (3390..=3700).contains(&m) {
                     return Some(m);
                 }
             }

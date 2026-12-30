@@ -557,10 +557,55 @@ pub(crate) fn run_disasm(
             disasm_from_dex_bundle(payload, req, dexes, pkg, launcher)
         }
 
-        InspectedTarget::Wasm { .. } => Err(
-            "WASM bytecode disassembly is not supported in v0.3.0; use action='query' kind='functions'|'imports'|'strings'"
-                .to_string(),
-        ),
+        InspectedTarget::Wasm { ref rich, .. } => {
+            let tgt = req.target.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let chosen_idx: Option<u32> = if let Some(t) = tgt {
+                rich.exports
+                    .iter()
+                    .find(|(n, k, _)| k == "func" && n.eq_ignore_ascii_case(t))
+                    .map(|(_, _, idx)| *idx)
+                    .or_else(|| {
+                        rich.func_names
+                            .iter()
+                            .find(|(_, n)| n.eq_ignore_ascii_case(t))
+                            .map(|(idx, _)| *idx)
+                    })
+                    .or_else(|| {
+                        let stripped = t.strip_prefix("func_").unwrap_or(t);
+                        if let Some(hex) = stripped.strip_prefix("0x").or_else(|| stripped.strip_prefix("0X")) {
+                            u32::from_str_radix(hex, 16).ok()
+                        } else {
+                            stripped.parse::<u32>().ok()
+                        }
+                    })
+            } else {
+                rich.exports
+                    .iter()
+                    .find(|(_, k, _)| k == "func")
+                    .map(|(_, _, idx)| *idx)
+                    .or_else(|| rich.code_bodies.first().map(|(idx, _)| *idx))
+            };
+            let func_idx = chosen_idx.ok_or_else(|| {
+                let names: Vec<String> = rich
+                    .exports
+                    .iter()
+                    .filter(|(_, k, _)| k == "func")
+                    .map(|(n, _, idx)| format!("{}({})", n, idx))
+                    .take(10)
+                    .collect();
+                format!(
+                    "WASM target {:?} not found (exported funcs: {})",
+                    tgt,
+                    names.join(", ")
+                )
+            })?;
+            let res = crate::engine::disasm_vm::disasm_wasm_function(rich, func_idx, req.max_insns);
+            let label = res
+                .symbol
+                .clone()
+                .unwrap_or_else(|| format!("func_{}", func_idx));
+            Ok(disasm_response_json(payload, req, &res, &label, false, None))
+        }
         InspectedTarget::Raw { .. } => {
             Err("cannot disassemble RAW binary with unknown architecture; use action='bytes'".to_string())
         }
@@ -1376,12 +1421,26 @@ fn run_query_functions(
     let mut items: Vec<JsonValue> = Vec::new();
 
     match target {
-        InspectedTarget::Native { ref info, .. } => {
+        InspectedTarget::Native { ref info, ref data, .. } => {
+            let code_ranges: Vec<(u64, u64)> = info
+                .sections
+                .iter()
+                .filter(|s| s.is_code && s.va != 0 && s.size > 0)
+                .map(|s| (s.va, s.va.saturating_add(s.virtual_size.max(s.size))))
+                .collect();
+            let in_code_or_unknown = |va: u64| {
+                if code_ranges.is_empty() || va == 0 {
+                    true
+                } else {
+                    code_ranges.iter().any(|&(lo, hi)| va >= lo && va < hi)
+                }
+            };
+
             let mut all_syms: Vec<RichSymbol> = Vec::new();
             let mut seen_vas = BTreeSet::new();
 
             for s in &info.symbols {
-                if s.kind == "data" {
+                if s.kind == "data" || !in_code_or_unknown(s.va) {
                     continue;
                 }
                 if s.va != 0 {
@@ -1390,7 +1449,7 @@ fn run_query_functions(
                 all_syms.push(s.clone());
             }
             for e in &info.exports {
-                if e.va != 0 && !seen_vas.contains(&e.va) {
+                if e.va != 0 && e.kind != "data" && in_code_or_unknown(e.va) && !seen_vas.contains(&e.va) {
                     seen_vas.insert(e.va);
                     all_syms.push(e.clone());
                 }
@@ -1408,6 +1467,14 @@ fn run_query_functions(
                         section: Some(".text".to_string()),
                         is_user: true,
                     });
+                }
+            }
+            // Fallback for stripped PE/ELF x86/x86_64 binaries lacking symbols/.pdata
+            if all_syms.len() < 4 && matches!(info.arch.as_str(), "x86" | "x86_64") {
+                for sym in crate::engine::disasm_x86::scan_stripped_x86_call_targets(data, info, 2000) {
+                    if seen_vas.insert(sym.va) {
+                        all_syms.push(sym);
+                    }
                 }
             }
 
@@ -2488,6 +2555,23 @@ pub(crate) fn run_bytes(
             "memberChain",
             JsonValue::Array(payload.member_chain.iter().map(JsonValue::str_val).collect()),
         ));
+    }
+    if let Some(native) = parse_native_rich(&payload.data) {
+        if let Some(sec) = native.sections.iter().find(|s| {
+            s.size > 0 && file_off >= s.offset && file_off < s.offset.saturating_add(s.size)
+        }) {
+            let sec_end = sec.offset.saturating_add(sec.size);
+            if file_off.saturating_add(chunk.len() as u64) > sec_end {
+                let in_sec = sec_end.saturating_sub(file_off);
+                entries.push((
+                    "sectionBoundaryNote",
+                    JsonValue::str_val(format!(
+                        "read crossed end of {} ({} byte(s) in section)",
+                        sec.name, in_sec
+                    )),
+                ));
+            }
+        }
     }
 
     if transform_low == "raw" || transform_low.is_empty() {

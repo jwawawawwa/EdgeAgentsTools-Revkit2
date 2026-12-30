@@ -211,13 +211,40 @@ fn resolve_hop_streaming<R: Read + Seek>(
     }
 
     let entries = read_zip_directory_streaming(reader, len)?;
-    let entry = entries.iter().find(|e| e.name == hop).ok_or_else(|| {
-        let sample = format_sample_list(entries.iter().map(|e| e.name.as_str()), hop);
-        format!(
-            "archive member '{}' not found (sample entries: {})",
-            hop, sample
-        )
-    })?;
+    let norm_hop = hop.replace('\\', "/");
+    let hop_low = norm_hop.to_ascii_lowercase();
+    let entry = entries
+        .iter()
+        .find(|e| e.name == hop)
+        .or_else(|| entries.iter().find(|e| e.name.replace('\\', "/") == norm_hop))
+        .or_else(|| {
+            entries
+                .iter()
+                .find(|e| e.name.replace('\\', "/").to_ascii_lowercase() == hop_low)
+        })
+        .or_else(|| {
+            // Allow unique basename/suffix match for ZIPs with non-UTF-8 (e.g. GBK) directory prefixes.
+            let suffix = format!("/{}", norm_hop.trim_start_matches('/'));
+            let matches: Vec<_> = entries
+                .iter()
+                .filter(|e| {
+                    let en = e.name.replace('\\', "/");
+                    en.ends_with(&suffix)
+                        || en
+                            .rsplit('/')
+                            .next()
+                            .is_some_and(|base| base.eq_ignore_ascii_case(&norm_hop))
+                })
+                .collect();
+            (matches.len() == 1).then(|| matches[0])
+        })
+        .ok_or_else(|| {
+            let sample = format_sample_list(entries.iter().map(|e| e.name.as_str()), hop);
+            format!(
+                "archive member '{}' not found (sample entries: {})",
+                hop, sample
+            )
+        })?;
     extract_zip_member_streaming(reader, entry, member_cap)
 }
 

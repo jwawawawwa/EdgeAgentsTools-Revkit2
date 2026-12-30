@@ -210,6 +210,8 @@ pub struct WasmRichInfo {
     pub func_names: Vec<(u32, String)>,
     pub data_strings: Vec<(u64, String)>,
     pub func_count: u32,
+    pub imported_funcs: u32,
+    pub code_bodies: Vec<(u32, Vec<u8>)>,
 }
 
 fn read_sleb_i64(data: &[u8], pos: &mut usize) -> Option<i64> {
@@ -456,7 +458,25 @@ fn parse_wasm_data_section(
     }
 }
 
-/// Parse rich WebAssembly metadata: imports, exports, `name` function symbols, and data strings.
+fn parse_wasm_code_section(sec: &[u8], imported_funcs: u32, out: &mut Vec<(u32, Vec<u8>)>) {
+    let mut pos = 0usize;
+    let Some(count) = read_leb_u32(sec, &mut pos) else {
+        return;
+    };
+    for i in 0..count.min(4096) {
+        let Some(body_sz) = read_leb_u32(sec, &mut pos) else {
+            break;
+        };
+        let end = match pos.checked_add(body_sz as usize) {
+            Some(e) if e <= sec.len() => e,
+            _ => break,
+        };
+        out.push((imported_funcs.saturating_add(i), sec[pos..end].to_vec()));
+        pos = end;
+    }
+}
+
+/// Parse rich WebAssembly metadata: imports, exports, `name` function symbols, code bodies, and data strings.
 pub fn parse_wasm_rich(data: &[u8]) -> Option<WasmRichInfo> {
     if data.len() < 8 || &data[0..4] != b"\x00asm" {
         return None;
@@ -466,6 +486,7 @@ pub fn parse_wasm_rich(data: &[u8]) -> Option<WasmRichInfo> {
     let mut exports = Vec::new();
     let mut func_names = Vec::new();
     let mut data_strings = Vec::new();
+    let mut code_bodies = Vec::new();
     let mut imported_funcs: u32 = 0;
     let mut defined_funcs: u32 = 0;
 
@@ -505,6 +526,9 @@ pub fn parse_wasm_rich(data: &[u8]) -> Option<WasmRichInfo> {
             7 => {
                 parse_wasm_rich_exports(sec_bytes, &mut exports);
             }
+            10 => {
+                parse_wasm_code_section(sec_bytes, imported_funcs, &mut code_bodies);
+            }
             11 => {
                 parse_wasm_data_section(sec_bytes, sec_start as u64, &mut data_strings);
             }
@@ -520,5 +544,7 @@ pub fn parse_wasm_rich(data: &[u8]) -> Option<WasmRichInfo> {
         func_names,
         data_strings,
         func_count: imported_funcs.saturating_add(defined_funcs),
+        imported_funcs,
+        code_bodies,
     })
 }
