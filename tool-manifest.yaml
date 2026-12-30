@@ -6,7 +6,7 @@ metadata:
   title: "RevKit2 Multi-Format Agent-First Static Analysis Engine"
   summary: "Zero-dependency, pure-fact static reverse-engineering engine for PE/ELF/Mach-O/WASM, Python (.pyc 3.7–3.14 / PyInstaller), Java (.class/.jar), and Android (.apk/AXML/.dex/.so). Provides 5 bounded actions (triage, disasm incl. WASM bytecode, xrefs, query, bytes), up to 3-hop '::' nested member recursion, auto-decoding (Base64 / URL-safe Base64 / Base64+XOR / Hex / ROT13 / 1-byte XOR), stripped function discovery, UTF-8 strings, and deterministic compact JSON stdout (<=16 KiB)."
   channel: official-open-source
-  license: GPL-3.0-or-later
+  license: LicenseRef-PolyForm-NC-SA
   repository: https://github.com/jwawawawwa/EdgeAgentsTools-Revkit2
 runtime:
   protocol: cli-json
