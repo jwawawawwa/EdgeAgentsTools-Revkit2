@@ -2,15 +2,16 @@ apiVersion: edgetools.io/v1alpha1
 kind: ToolManifest
 metadata:
   id: edgetools-revkit2-rs
-  version: "0.3.0"
+  version: "0.3.1"
   title: "RevKit2 Multi-Format Agent-First Static Analysis Engine"
-  summary: "Zero-dependency, pure-fact static reverse-engineering engine for PE/ELF/Mach-O/WASM, Python (.pyc/PyInstaller), Java (.class/.jar), and Android (.apk/AXML/.dex/.so). Provides 5 bounded actions (triage, disasm, xrefs, query, bytes), up to 3-hop nested member recursion, one-shot inline main disassembly, section-aware smart strings, deterministic compact JSON stdout (<=16KB), and lazy artifact output."
+  summary: "Zero-dependency, pure-fact static reverse-engineering engine for PE/ELF/Mach-O/WASM, Python (.pyc/PyInstaller), Java (.class/.jar), and Android (.apk/AXML/.dex/.so). Provides 5 bounded actions (triage, disasm, xrefs, query, bytes), up to 3-hop '::' nested member recursion, one-shot inline mainDisasm (<=60 lines), section-aware smart strings, and deterministic compact JSON stdout (<=16 KiB). Static-only boundary: does NOT execute binaries, emulate code, run symbolic execution/SMT solving, or access the network."
   channel: official-open-source
   license: MIT
   repository: https://github.com/jwawawawwa/EdgeAgentsTools-Revkit2
 runtime:
   protocol: cli-json
-  image: ghcr.io/jwawawawwa/edgetools-revkit2-rs@sha256:ec1e32f21758d67a870184da43fd8fa1c8b30222ef8ed100be3e9fd3eeec64fa
+  # TODO: push ghcr.io/jwawawawwa/edgetools-revkit2-rs:0.3.1 and replace placeholder with remote manifest digest (never use :latest)
+  image: ghcr.io/jwawawawwa/edgetools-revkit2-rs@sha256:0000000000000000000000000000000000000000000000000000000000000000
   keepWarm: false
   entrypoint:
     - /usr/local/bin/edgetools-revkit2-rs
@@ -42,7 +43,7 @@ inputSchema:
         - query
         - bytes
       default: triage
-      description: "Analysis action to execute (default: triage)."
+      description: "Analysis action (default: triage). Pitfalls: (1) Always start with triage once—it inlines <=60-line mainDisasm and smart hints so simple targets finish in 1 call; (2) query is lazy and paginated (limit 1..200) instead of dumping full lists; (3) stdout is compact deterministic JSON <=16 KiB—when truncated, read budget.overflowFile in /outputs; (4) static-only (no emulation/SMT/dynamic execution)."
     kind:
       type: string
       enum:
@@ -54,16 +55,16 @@ inputSchema:
       description: "Sub-view for action=query (default: strings)."
     input_file:
       type: string
-      description: "Optional staged input path; omit to auto-select single file mounted in EDGETOOLS_INPUT_DIR (/inputs)."
+      description: "Optional staged input filename inside EDGETOOLS_INPUT_DIR (/inputs). Omit to auto-select the sole regular file; paths escaping /inputs, '..' traversal, NUL bytes, and symlinks are rejected."
     member:
       type: string
-      description: "Optional nested container member path (1..3 '::'-delimited hops, e.g. 'classes.dex' or 'outer.zip::pyi:main')."
+      description: "Optional nested container member path (1..3 '::'-delimited hops, e.g. 'classes.dex', 'lib/arm64-v8a/libnative.so', 'pyi:main', 'pyz:mod', 'slice:arm64', or 'outer.zip::pyi:main'). Leading '/', '..', ':', and >3 hops are rejected."
     target:
       type: string
-      description: "Target for disasm/xrefs/bytes: 'va:0x..', 'rva:0x..', 'off:0x..', symbol name, or string substring."
+      description: "Target for disasm/xrefs/bytes: 'va:0x..', 'rva:0x..', 'off:0x..', raw '0x..', symbol name (e.g. 'main', 'com.demo.Main.check'), or string substring for xrefs. Prefer explicit prefixes (va:/rva:/off:) to avoid offset confusion."
     output_dir:
       type: string
-      description: "Optional artifact directory (defaults to EDGETOOLS_OUTPUT_DIR when mounted)."
+      description: "Optional artifact directory override (defaults to EDGETOOLS_OUTPUT_DIR when mounted). Cannot escape EDGETOOLS_OUTPUT_DIR or use '..'/symlinks; only flat filenames matching ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$ are written."
     include_main_disasm:
       type: boolean
       default: true
@@ -151,7 +152,7 @@ inputSchema:
       description: "Byte window size for bytes action (16..4096, default: 128)."
     transform:
       type: string
-      description: "Decode transform for bytes action: raw, xor:0xNN, u32_le, u32_be, base64, or utf16le."
+      description: "Decode transform for bytes action: raw, xor:0xNN, xor:hex:<key>, u32_le, u32_be, base64, or utf16le."
     max_input_bytes:
       type: integer
       minimum: 1

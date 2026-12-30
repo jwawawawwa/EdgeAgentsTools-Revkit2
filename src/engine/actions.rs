@@ -2494,6 +2494,36 @@ pub(crate) fn run_bytes(
         let ent = shannon_entropy(&chunk);
         entries.push(("entropy", JsonValue::Float(ent)));
         entries.push(("lines", hexdump_lines_to_json(&chunk, file_off)));
+    } else if let Some(key_str) = transform_low.strip_prefix("xor:hex:") {
+        let cleaned: String = key_str
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != ':' && *c != '-' && *c != '_')
+            .collect();
+        if cleaned.is_empty() || cleaned.len() % 2 != 0 {
+            return Err(format!(
+                "invalid multi-byte xor hex key '{}': expected an even number of hex digits",
+                key_str
+            ));
+        }
+        let mut key_bytes = Vec::with_capacity(cleaned.len() / 2);
+        for pair in cleaned.as_bytes().chunks_exact(2) {
+            let s = std::str::from_utf8(pair).map_err(|_| "invalid hex key encoding".to_string())?;
+            let b = u8::from_str_radix(s, 16)
+                .map_err(|_| format!("invalid hex byte '{}' in xor key", s))?;
+            key_bytes.push(b);
+        }
+        let xored: Vec<u8> = chunk
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| b ^ key_bytes[i % key_bytes.len()])
+            .collect();
+        let decoded_ascii: String = xored
+            .iter()
+            .map(|&b| if (0x20..=0x7e).contains(&b) { b as char } else { '.' })
+            .collect();
+        entries.push(("xorKey", JsonValue::str_val(format!("hex:{}", cleaned))));
+        entries.push(("decodedAscii", JsonValue::str_val(decoded_ascii)));
+        entries.push(("lines", hexdump_lines_to_json(&xored, file_off)));
     } else if let Some(key_str) = transform_low.strip_prefix("xor:") {
         let key = parse_xor_key(key_str)?;
         let xored = apply_single_byte_xor(&chunk, key);
@@ -2557,7 +2587,7 @@ pub(crate) fn run_bytes(
         entries.push(("u16Count", JsonValue::Uint(units.len() as u64)));
     } else {
         return Err(format!(
-            "unknown bytes transform '{}': expected raw, xor:0xNN, u32_le, u32_be, base64, or utf16le",
+            "unknown bytes transform '{}': expected raw, xor:0xNN, xor:hex:..., u32_le, u32_be, base64, or utf16le",
             transform_raw
         ));
     }

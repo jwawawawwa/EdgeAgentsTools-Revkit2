@@ -24,20 +24,82 @@ use crate::sha256::sha256_hex;
 
 const MAX_FLAT_OUTPUT_FILES: usize = 32;
 
-fn make_error_json(status: &str, message: &str) -> JsonValue {
-    JsonValue::obj(vec![
-        ("schemaVersion", JsonValue::str_val("3.0.0")),
-        ("status", JsonValue::str_val(status)),
-        (
-            "error",
-            JsonValue::obj(vec![("message", JsonValue::str_val(message))]),
-        ),
-    ])
+/// Validates a flat output artifact filename against `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$` without `..`.
+pub fn is_valid_flat_filename(filename: &str) -> bool {
+    let bytes = filename.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 || filename.contains("..") {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-fn reject(message: impl Into<String>) -> (String, JsonValue) {
+/// Builds a deterministic, <= 16 KiB structured rejection envelope matching EdgeAgentsTools rules.
+pub fn build_rejected_envelope(action: Option<&str>, code: &str, message: &str) -> JsonValue {
+    let mut clipped = message.to_string();
+    let mut truncated = false;
+    let max_msg_chars = 8192usize;
+    if clipped.chars().count() > max_msg_chars {
+        clipped = clipped.chars().take(max_msg_chars.saturating_sub(3)).collect();
+        clipped.push_str("...");
+        truncated = true;
+    }
+
+    let make = |msg: &str, trunc: bool, bytes: u64| {
+        let mut entries = vec![
+            ("schemaVersion", JsonValue::str_val("3.0.0")),
+            ("tool", JsonValue::str_val(crate::TOOL_ID)),
+            ("version", JsonValue::str_val(crate::TOOL_VERSION)),
+        ];
+        if let Some(act) = action {
+            entries.push(("action", JsonValue::str_val(act)));
+        }
+        entries.extend([
+            ("status", JsonValue::str_val("rejected")),
+            (
+                "error",
+                JsonValue::obj(vec![
+                    ("code", JsonValue::str_val(code)),
+                    ("message", JsonValue::str_val(msg)),
+                ]),
+            ),
+            (
+                "budget",
+                JsonValue::obj(vec![
+                    ("truncated", JsonValue::Bool(trunc)),
+                    ("bytes", JsonValue::Uint(bytes)),
+                    ("limit", JsonValue::Uint(MAX_STDOUT_BYTES as u64)),
+                ]),
+            ),
+        ]);
+        JsonValue::obj(entries)
+    };
+
+    let mut env = make(&clipped, truncated, 0);
+    for _ in 0..3 {
+        let len = env.to_compact_string().len() as u64;
+        set_budget_field(&mut env, "bytes", JsonValue::Uint(len));
+    }
+    if env.to_compact_string().len() > MAX_STDOUT_BYTES {
+        clipped = clipped.chars().take(512).collect();
+        clipped.push_str("...");
+        truncated = true;
+        env = make(&clipped, truncated, 0);
+        for _ in 0..3 {
+            let len = env.to_compact_string().len() as u64;
+            set_budget_field(&mut env, "bytes", JsonValue::Uint(len));
+        }
+    }
+    env
+}
+
+fn reject_with(action: &str, code: &str, message: impl Into<String>) -> (String, JsonValue) {
     let msg = message.into();
-    let json = make_error_json("rejected", &msg);
+    let json = build_rejected_envelope(Some(action), code, &msg);
     (msg, json)
 }
 
@@ -284,8 +346,11 @@ fn validate_flat_output_dir(out_dir: &Path, planned_names: &[&str]) -> Result<()
 }
 
 fn write_flat_file(out_dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), String> {
-    if filename.contains('/') || filename.contains('\\') || filename.contains("..") {
-        return Err(format!("invalid flat artifact name '{}'", filename));
+    if !is_valid_flat_filename(filename) {
+        return Err(format!(
+            "invalid flat artifact name '{}': must match ^[a-zA-Z0-9][a-zA-Z0-9._-]{{0,127}}$ without '..'",
+            filename
+        ));
     }
     let target = out_dir.join(filename);
     if let Ok(meta) = fs::symlink_metadata(&target) {
@@ -371,18 +436,21 @@ pub fn dispatch(req: &ActionRequest) -> Result<JsonValue, (String, JsonValue)> {
     let input_dir_env = env::var("EDGETOOLS_INPUT_DIR").ok();
     let output_dir_env = env::var("EDGETOOLS_OUTPUT_DIR").ok();
 
+    let action_str = req.action.as_str();
     let input_path = resolve_input_path(req.input_file.as_deref(), input_dir_env.as_deref())
-        .map_err(reject)?;
+        .map_err(|m| reject_with(action_str, "INVALID_INPUT", m))?;
     rule_checks.push((
         "safe_input_path",
         true,
         format!("Resolved '{}'", input_path.display()),
     ));
 
-    let output_dir = resolve_output_dir(req.output_dir.as_deref(), output_dir_env.as_deref());
+    let output_dir =
+        resolve_output_dir_checked(req.output_dir.as_deref(), output_dir_env.as_deref())
+            .map_err(|m| reject_with(action_str, "INVALID_INPUT", m))?;
 
     let payload = resolve_target_payload(&input_path, req.member.as_deref(), req.max_input_bytes)
-        .map_err(reject)?;
+        .map_err(|m| reject_with(action_str, "INVALID_INPUT", m))?;
     rule_checks.push((
         "bounded_container_resolution",
         true,
@@ -395,7 +463,8 @@ pub fn dispatch(req: &ActionRequest) -> Result<JsonValue, (String, JsonValue)> {
 
     let (mut report, symbols_artifact, pyi_main_pyc, input_sha256) = match req.action {
         ActionKind::Triage => {
-            let out = triage::run_triage(&payload, req, &mut progress).map_err(reject)?;
+            let out = triage::run_triage(&payload, req, &mut progress)
+                .map_err(|m| reject_with(action_str, "ANALYSIS_FAILED", m))?;
             (
                 out.report,
                 out.symbols_artifact,
@@ -404,23 +473,31 @@ pub fn dispatch(req: &ActionRequest) -> Result<JsonValue, (String, JsonValue)> {
             )
         }
         ActionKind::Disasm => {
-            let (sha, _) = triage::compute_payload_sha256(&payload).map_err(reject)?;
-            let r = actions::run_disasm(&payload, req, &mut progress).map_err(reject)?;
+            let (sha, _) = triage::compute_payload_sha256(&payload)
+                .map_err(|m| reject_with(action_str, "ANALYSIS_FAILED", m))?;
+            let r = actions::run_disasm(&payload, req, &mut progress)
+                .map_err(|m| reject_with(action_str, "ANALYSIS_FAILED", m))?;
             (r, None, None, sha)
         }
         ActionKind::Xrefs => {
-            let (sha, _) = triage::compute_payload_sha256(&payload).map_err(reject)?;
-            let r = actions::run_xrefs(&payload, req, &mut progress).map_err(reject)?;
+            let (sha, _) = triage::compute_payload_sha256(&payload)
+                .map_err(|m| reject_with(action_str, "ANALYSIS_FAILED", m))?;
+            let r = actions::run_xrefs(&payload, req, &mut progress)
+                .map_err(|m| reject_with(action_str, "ANALYSIS_FAILED", m))?;
             (r, None, None, sha)
         }
         ActionKind::Query => {
-            let (sha, _) = triage::compute_payload_sha256(&payload).map_err(reject)?;
-            let r = actions::run_query(&payload, req, &mut progress).map_err(reject)?;
+            let (sha, _) = triage::compute_payload_sha256(&payload)
+                .map_err(|m| reject_with(action_str, "ANALYSIS_FAILED", m))?;
+            let r = actions::run_query(&payload, req, &mut progress)
+                .map_err(|m| reject_with(action_str, "ANALYSIS_FAILED", m))?;
             (r, None, None, sha)
         }
         ActionKind::Bytes => {
-            let (sha, _) = triage::compute_payload_sha256(&payload).map_err(reject)?;
-            let r = actions::run_bytes(&payload, req, &mut progress).map_err(reject)?;
+            let (sha, _) = triage::compute_payload_sha256(&payload)
+                .map_err(|m| reject_with(action_str, "ANALYSIS_FAILED", m))?;
+            let r = actions::run_bytes(&payload, req, &mut progress)
+                .map_err(|m| reject_with(action_str, "ANALYSIS_FAILED", m))?;
             (r, None, None, sha)
         }
     };
@@ -439,19 +516,23 @@ pub fn dispatch(req: &ActionRequest) -> Result<JsonValue, (String, JsonValue)> {
         set_obj_field(&mut report, "artifacts", JsonValue::obj(art_entries));
     }
 
+    set_budget_field(&mut report, "limit", JsonValue::Uint(MAX_STDOUT_BYTES as u64));
     let initial_len = recompute_stdout_bytes_fixpoint(&mut report);
     let untruncated_report = report.clone();
     let was_truncated = if initial_len > MAX_STDOUT_BYTES {
-        if req.action != ActionKind::Triage && output_dir.is_some() {
-            let full_name = format!("{}_full.json", req.action.as_str());
-            set_obj_field(
-                &mut report,
-                "artifacts",
-                JsonValue::obj(vec![
-                    ("fullOutput", JsonValue::str_val(&full_name)),
-                    ("audit", JsonValue::str_val("audit.json")),
-                ]),
-            );
+        let full_name = format!("{}_full.json", req.action.as_str());
+        if output_dir.is_some() {
+            set_budget_field(&mut report, "overflowFile", JsonValue::str_val(&full_name));
+            if req.action != ActionKind::Triage {
+                set_obj_field(
+                    &mut report,
+                    "artifacts",
+                    JsonValue::obj(vec![
+                        ("fullOutput", JsonValue::str_val(&full_name)),
+                        ("audit", JsonValue::str_val("audit.json")),
+                    ]),
+                );
+            }
         }
         enforce_stdout_budget(&mut report, MAX_STDOUT_BYTES)
     } else {
@@ -484,7 +565,8 @@ pub fn dispatch(req: &ActionRequest) -> Result<JsonValue, (String, JsonValue)> {
             planned.push(&full_filename);
         }
 
-        validate_flat_output_dir(out_dir, &planned).map_err(reject)?;
+        validate_flat_output_dir(out_dir, &planned)
+            .map_err(|m| reject_with(action_str, "OUTPUT_ERROR", m))?;
         let mut written_names: Vec<String> = Vec::new();
 
         if req.action == ActionKind::Triage {
@@ -493,7 +575,7 @@ pub fn dispatch(req: &ActionRequest) -> Result<JsonValue, (String, JsonValue)> {
                 "triage_full.json",
                 untruncated_report.to_compact_string().as_bytes(),
             )
-            .map_err(reject)?;
+            .map_err(|m| reject_with(action_str, "OUTPUT_ERROR", m))?;
             written_names.push("triage_full.json".to_string());
 
             if let Some(ref syms) = symbols_artifact {
@@ -502,11 +584,12 @@ pub fn dispatch(req: &ActionRequest) -> Result<JsonValue, (String, JsonValue)> {
                     "symbols.json",
                     syms.to_compact_string().as_bytes(),
                 )
-                .map_err(reject)?;
+                .map_err(|m| reject_with(action_str, "OUTPUT_ERROR", m))?;
                 written_names.push("symbols.json".to_string());
             }
             if let Some(ref pyc) = pyi_main_pyc {
-                write_flat_file(out_dir, "pyi_main.pyc", pyc).map_err(reject)?;
+                write_flat_file(out_dir, "pyi_main.pyc", pyc)
+                    .map_err(|m| reject_with(action_str, "OUTPUT_ERROR", m))?;
                 written_names.push("pyi_main.pyc".to_string());
             }
         } else if was_truncated {
@@ -515,7 +598,7 @@ pub fn dispatch(req: &ActionRequest) -> Result<JsonValue, (String, JsonValue)> {
                 &full_filename,
                 untruncated_report.to_compact_string().as_bytes(),
             )
-            .map_err(reject)?;
+            .map_err(|m| reject_with(action_str, "OUTPUT_ERROR", m))?;
             written_names.push(full_filename);
         }
 
@@ -535,7 +618,7 @@ pub fn dispatch(req: &ActionRequest) -> Result<JsonValue, (String, JsonValue)> {
             "audit.json",
             audit_json.to_compact_string().as_bytes(),
         )
-        .map_err(reject)?;
+        .map_err(|m| reject_with(action_str, "OUTPUT_ERROR", m))?;
     }
 
     Ok(report)

@@ -1,6 +1,6 @@
 [package]
 name = "edgetools-revkit2-rs"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "High-performance, pure-Rust, auditable, progress-streaming multi-format binary triage & RE/CTF static analysis engine for EdgeAgentsTools"
 license = "MIT"

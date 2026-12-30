@@ -1,7 +1,7 @@
 //! 5-action request parser, address reference parsing, input/output path resolution, and member-hop validation.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::json::{parse_json, JsonValue};
 use crate::DEFAULT_MAX_INPUT_BYTES;
@@ -376,15 +376,103 @@ pub fn parse_address_ref(raw: &str) -> AddressRef {
     AddressRef::Symbol(trimmed.to_string())
 }
 
+fn is_abs_or_rooted(p: &Path, raw: &str) -> bool {
+    // Treat leading '/' or '\' as absolute even on Windows so Unix container paths are not joined to input_dir.
+    p.is_absolute() || raw.starts_with('/') || raw.starts_with('\\')
+}
+
+fn has_parent_dir(p: &Path) -> bool {
+    p.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_)) | None
+                ) {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_canonical_prefix(path: &Path) -> PathBuf {
+    let mut remainder: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    loop {
+        if fs::symlink_metadata(cur).is_ok() {
+            if let Ok(mut canon) = fs::canonicalize(cur) {
+                for seg in remainder.into_iter().rev() {
+                    canon.push(seg);
+                }
+                return canon;
+            }
+        }
+        match (cur.file_name(), cur.parent()) {
+            (Some(name), Some(parent)) if parent != cur => {
+                remainder.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return normalize_lexical(path),
+        }
+    }
+}
+
+fn is_within_base(candidate: &Path, base: &Path) -> bool {
+    let base_cmp = if fs::symlink_metadata(base).is_ok() {
+        fs::canonicalize(base).unwrap_or_else(|_| normalize_lexical(base))
+    } else {
+        normalize_lexical(base)
+    };
+    let cand_cmp = if fs::symlink_metadata(base).is_ok() {
+        resolve_canonical_prefix(candidate)
+    } else {
+        normalize_lexical(candidate)
+    };
+    cand_cmp.starts_with(&base_cmp)
+}
+
+fn check_no_symlink_components(candidate: &Path, base: &Path) -> Result<(), String> {
+    let mut cur = candidate;
+    loop {
+        if cur == base {
+            break;
+        }
+        if let Ok(meta) = fs::symlink_metadata(cur) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing symlink path '{}'",
+                    cur.display()
+                ));
+            }
+        }
+        match cur.parent() {
+            Some(parent) if parent != cur => cur = parent,
+            _ => break,
+        }
+    }
+    Ok(())
+}
+
 /// Resolves the target input binary path from explicit `input_file` or single-file auto-discovery in `input_dir`.
+///
+/// When `input_dir_env` is explicitly set (sandbox/container mode), `input_file` is strictly confined
+/// inside `input_dir`: NUL bytes, `..` traversal, out-of-bounds absolute paths, and symlinks are rejected.
 pub fn resolve_input_path(
     input_file: Option<&str>,
     input_dir_env: Option<&str>,
 ) -> Result<PathBuf, String> {
-    let input_dir_str = input_dir_env
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("/inputs");
+    let trimmed_env = input_dir_env.map(str::trim).filter(|s| !s.is_empty());
+    let sandboxed = trimmed_env.is_some();
+    let input_dir_str = trimmed_env.unwrap_or("/inputs");
     let input_dir = Path::new(input_dir_str);
 
     if let Some(raw) = input_file.map(str::trim).filter(|s| !s.is_empty()) {
@@ -392,8 +480,30 @@ pub fn resolve_input_path(
             return Err("invalid input_file: contains NUL byte".to_string());
         }
         let p = Path::new(raw);
-        // Treat leading '/' or '\' as absolute even on Windows so Unix container paths are not joined to input_dir.
-        if p.is_absolute() || raw.starts_with('/') || raw.starts_with('\\') {
+        if sandboxed {
+            if has_parent_dir(p) {
+                return Err(format!(
+                    "invalid input_file '{}': '..' path traversal is not allowed",
+                    raw
+                ));
+            }
+            let candidate = if is_abs_or_rooted(p, raw) {
+                p.to_path_buf()
+            } else {
+                input_dir.join(p)
+            };
+            check_no_symlink_components(&candidate, input_dir)?;
+            if !is_within_base(&candidate, input_dir) {
+                return Err(format!(
+                    "invalid input_file '{}': path escapes EDGETOOLS_INPUT_DIR '{}'",
+                    raw,
+                    input_dir.display()
+                ));
+            }
+            return Ok(candidate);
+        }
+
+        if is_abs_or_rooted(p, raw) {
             return Ok(p.to_path_buf());
         }
         let candidate = input_dir.join(p);
@@ -401,6 +511,15 @@ pub fn resolve_input_path(
             return Ok(candidate);
         }
         return Ok(PathBuf::from(raw));
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(input_dir) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "input directory '{}' must not be a symlink",
+                input_dir.display()
+            ));
+        }
     }
 
     let entries = fs::read_dir(input_dir).map_err(|e| {
@@ -421,7 +540,17 @@ pub fn resolve_input_path(
             )
         })?;
         let path = entry.path();
-        if path.is_file() {
+        let meta = fs::symlink_metadata(&path).map_err(|e| {
+            format!("failed stating entry '{}': {}", path.display(), e)
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing symlink entry '{}' in input directory '{}'",
+                entry.file_name().to_string_lossy(),
+                input_dir.display()
+            ));
+        }
+        if meta.file_type().is_file() {
             let name = entry.file_name().to_string_lossy().into_owned();
             files.push((name, path));
         }
@@ -446,21 +575,70 @@ pub fn resolve_input_path(
     }
 }
 
+/// Resolves and validates the output artifact directory against `EDGETOOLS_OUTPUT_DIR` when set.
+pub fn resolve_output_dir_checked(
+    output_dir: Option<&str>,
+    output_dir_env: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
+    let env_base = output_dir_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+
+    if let Some(explicit) = output_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        if explicit.contains('\0') {
+            return Err("invalid output_dir: contains NUL byte".to_string());
+        }
+        let p = Path::new(explicit);
+        if let Some(base) = env_base {
+            if has_parent_dir(p) {
+                return Err(format!(
+                    "invalid output_dir '{}': '..' path traversal is not allowed",
+                    explicit
+                ));
+            }
+            let candidate = if is_abs_or_rooted(p, explicit) {
+                p.to_path_buf()
+            } else {
+                base.join(p)
+            };
+            check_no_symlink_components(&candidate, base)?;
+            if !is_within_base(&candidate, base) {
+                return Err(format!(
+                    "invalid output_dir '{}': path escapes EDGETOOLS_OUTPUT_DIR '{}'",
+                    explicit,
+                    base.display()
+                ));
+            }
+            return Ok(Some(candidate));
+        }
+        return Ok(Some(p.to_path_buf()));
+    }
+
+    if let Some(base) = env_base {
+        if let Ok(meta) = fs::symlink_metadata(base) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "output directory '{}' must not be a symlink",
+                    base.display()
+                ));
+            }
+            if meta.file_type().is_dir() {
+                return Ok(Some(base.to_path_buf()));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Resolves the output artifact directory from an explicit parameter or an existing env directory.
 pub fn resolve_output_dir(
     output_dir: Option<&str>,
     output_dir_env: Option<&str>,
 ) -> Option<PathBuf> {
-    if let Some(explicit) = output_dir.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(PathBuf::from(explicit));
-    }
-    if let Some(env_dir) = output_dir_env.map(str::trim).filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(env_dir);
-        if p.is_dir() {
-            return Some(p);
-        }
-    }
-    None
+    resolve_output_dir_checked(output_dir, output_dir_env)
+        .ok()
+        .flatten()
 }
 
 /// Parses and validates `::`-delimited nested container member hops (`1..=3` hops, traversal-safe).

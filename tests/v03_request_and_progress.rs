@@ -7,10 +7,12 @@ use edgetools_revkit2_rs::engine::model::{
 };
 use edgetools_revkit2_rs::engine::request::{
     parse_action_request_json, parse_address_ref, parse_member_hops, resolve_input_path,
-    resolve_output_dir, ActionKind, AddressRef, QueryKind, DEFAULT_DISASM_INSNS,
-    DEFAULT_TRIAGE_INLINE_INSNS, MAX_DISASM_INSNS, MAX_MEMBER_DECOMPRESS_BYTES, MAX_MEMBER_HOPS,
-    MAX_STDOUT_BYTES, MAX_TOTAL_DECOMPRESS_BYTES, MAX_XREF_SCAN_INSNS,
+    resolve_output_dir, resolve_output_dir_checked, ActionKind, AddressRef, QueryKind,
+    DEFAULT_DISASM_INSNS, DEFAULT_TRIAGE_INLINE_INSNS, MAX_DISASM_INSNS,
+    MAX_MEMBER_DECOMPRESS_BYTES, MAX_MEMBER_HOPS, MAX_STDOUT_BYTES, MAX_TOTAL_DECOMPRESS_BYTES,
+    MAX_XREF_SCAN_INSNS,
 };
+use edgetools_revkit2_rs::engine::{build_rejected_envelope, is_valid_flat_filename};
 use edgetools_revkit2_rs::json::parse_json;
 use edgetools_revkit2_rs::progress::{format_progress_line, ProgressReporter};
 use edgetools_revkit2_rs::DEFAULT_MAX_INPUT_BYTES;
@@ -111,24 +113,40 @@ fn test_resolve_input_path_auto_single_and_multi_error() {
         resolve_input_path(Some("   "), Some(&dir_str)).expect("empty input_file auto-selects");
     assert_eq!(resolved_empty, only_file);
 
-    // Relative input_file resolves under input_dir when present, falls back otherwise
+    // Relative input_file resolves strictly inside EDGETOOLS_INPUT_DIR when sandboxed
     let rel_hit =
         resolve_input_path(Some("zeta_only.bin"), Some(&dir_str)).expect("relative hit");
     assert_eq!(rel_hit, only_file);
-    let rel_miss = resolve_input_path(Some("local_rel.bin"), Some(&dir_str))
-        .expect("relative fallback");
-    assert_eq!(rel_miss, PathBuf::from("local_rel.bin"));
+    let rel_miss_sandboxed =
+        resolve_input_path(Some("local_rel.bin"), Some(&dir_str)).expect("confined relative");
+    assert_eq!(rel_miss_sandboxed, dir.join("local_rel.bin"));
 
-    // Absolute input_file returns direct
+    // Unsandboxed local CLI mode still allows relative fallback & absolute paths
+    let rel_local = resolve_input_path(Some("local_rel.bin"), None).expect("local fallback");
+    assert_eq!(rel_local, PathBuf::from("local_rel.bin"));
+    assert_eq!(
+        resolve_input_path(Some("/workspace/sample.elf"), None).expect("local unix abs"),
+        PathBuf::from("/workspace/sample.elf")
+    );
+
+    // Absolute input_file inside EDGETOOLS_INPUT_DIR succeeds; outside escapes are rejected
     let abs_path = dir.join("abs_target.bin");
     let abs_str = abs_path.to_string_lossy().into_owned();
     assert_eq!(
-        resolve_input_path(Some(&abs_str), Some(&dir_str)).expect("abs path"),
+        resolve_input_path(Some(&abs_str), Some(&dir_str)).expect("abs path inside input_dir"),
         abs_path
     );
-    assert_eq!(
-        resolve_input_path(Some("/workspace/sample.elf"), Some(&dir_str)).expect("unix abs"),
-        PathBuf::from("/workspace/sample.elf")
+    assert!(
+        resolve_input_path(Some("/workspace/sample.elf"), Some(&dir_str)).is_err(),
+        "absolute path escaping EDGETOOLS_INPUT_DIR must be rejected"
+    );
+    assert!(
+        resolve_input_path(Some("../escape.bin"), Some(&dir_str)).is_err(),
+        "'..' traversal in EDGETOOLS_INPUT_DIR must be rejected"
+    );
+    assert!(
+        resolve_input_path(Some("bad\0name.bin"), Some(&dir_str)).is_err(),
+        "NUL byte in input_file must be rejected"
     );
 
     // 2 regular files -> error listing filenames sorted deterministically
@@ -148,11 +166,24 @@ fn test_resolve_input_path_auto_single_and_multi_error() {
         err_multi
     );
 
-    // resolve_output_dir behavior
+    // resolve_output_dir & resolve_output_dir_checked behavior
     assert_eq!(
-        resolve_output_dir(Some("  /custom/out  "), Some(&dir_str)),
+        resolve_output_dir(Some("  /custom/out  "), None),
         Some(PathBuf::from("/custom/out"))
     );
+    assert!(
+        resolve_output_dir_checked(Some("/custom/out"), Some(&dir_str)).is_err(),
+        "output_dir escaping EDGETOOLS_OUTPUT_DIR must be rejected"
+    );
+    assert!(
+        resolve_output_dir_checked(Some("../escape_out"), Some(&dir_str)).is_err(),
+        "output_dir traversal must be rejected"
+    );
+    assert_eq!(
+        resolve_output_dir_checked(Some("sub_out"), Some(&dir_str)).expect("inside output_dir"),
+        Some(dir.join("sub_out"))
+    );
+    assert_eq!(resolve_output_dir(Some("/custom/out"), Some(&dir_str)), None);
     assert_eq!(resolve_output_dir(None, Some(&dir_str)), Some(dir.clone()));
     let missing_out = dir.join("does_not_exist_out");
     assert_eq!(
@@ -160,6 +191,40 @@ fn test_resolve_input_path_auto_single_and_multi_error() {
         None
     );
     assert_eq!(resolve_output_dir(None, None), None);
+
+    // Flat filename validation matches ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$ without '..'
+    assert!(is_valid_flat_filename("triage_full.json"));
+    assert!(is_valid_flat_filename("audit.json"));
+    assert!(is_valid_flat_filename("a"));
+    assert!(!is_valid_flat_filename(""));
+    assert!(!is_valid_flat_filename(".hidden"));
+    assert!(!is_valid_flat_filename("sub/file.json"));
+    assert!(!is_valid_flat_filename("a..b.json"));
+    assert!(!is_valid_flat_filename("bad name.json"));
+    assert!(!is_valid_flat_filename(&"a".repeat(129)));
+
+    // Structured rejected envelope matches EdgeAgentsTools spec
+    let rej = build_rejected_envelope(Some("triage"), "INVALID_INPUT", "bad file");
+    assert_eq!(rej.get("tool").and_then(|v| v.as_str()), Some("edgetools-revkit2-rs"));
+    assert_eq!(
+        rej.get("version").and_then(|v| v.as_str()),
+        Some(edgetools_revkit2_rs::TOOL_VERSION)
+    );
+    assert_eq!(rej.get("action").and_then(|v| v.as_str()), Some("triage"));
+    assert_eq!(rej.get("status").and_then(|v| v.as_str()), Some("rejected"));
+    assert_eq!(
+        rej.get("error").and_then(|e| e.get("code")).and_then(|v| v.as_str()),
+        Some("INVALID_INPUT")
+    );
+    let rej_len = rej.to_compact_string().len() as u64;
+    assert_eq!(
+        rej.get("budget").and_then(|b| b.get("bytes")).and_then(|v| v.as_u64()),
+        Some(rej_len)
+    );
+    assert_eq!(
+        rej.get("budget").and_then(|b| b.get("limit")).and_then(|v| v.as_u64()),
+        Some(MAX_STDOUT_BYTES as u64)
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

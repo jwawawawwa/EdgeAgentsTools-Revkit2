@@ -922,6 +922,18 @@ fn test_stdout_16kb_hard_cap_spills_to_outputs() {
             .and_then(|v| v.as_bool()),
         Some(true)
     );
+    assert_eq!(
+        res.get("budget")
+            .and_then(|b| b.get("overflowFile"))
+            .and_then(|v| v.as_str()),
+        Some("query_full.json")
+    );
+    assert_eq!(
+        res.get("budget")
+            .and_then(|b| b.get("limit"))
+            .and_then(|v| v.as_u64()),
+        Some(MAX_STDOUT_BYTES as u64)
+    );
 
     let spilled_path = out_dir.join("query_full.json");
     assert!(spilled_path.is_file(), "expected query_full.json spill");

@@ -311,8 +311,23 @@ fn test_cli_error_exit_codes_and_legacy_hexdump() {
         Some("3.0.0")
     );
     assert_eq!(
+        err_obj.get("tool").and_then(|v| v.as_str()),
+        Some("edgetools-revkit2-rs")
+    );
+    assert_eq!(
+        err_obj.get("version").and_then(|v| v.as_str()),
+        Some(edgetools_revkit2_rs::TOOL_VERSION)
+    );
+    assert_eq!(
         err_obj.get("status").and_then(|v| v.as_str()),
         Some("rejected")
+    );
+    assert_eq!(
+        err_obj
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(|c| c.as_str()),
+        Some("INVALID_REQUEST")
     );
     assert!(
         err_obj
@@ -320,6 +335,44 @@ fn test_cli_error_exit_codes_and_legacy_hexdump() {
             .and_then(|e| e.get("message"))
             .and_then(|m| m.as_str())
             .is_some()
+    );
+    assert_eq!(
+        err_obj
+            .get("budget")
+            .and_then(|b| b.get("limit"))
+            .and_then(|v| v.as_u64()),
+        Some(16_384)
+    );
+
+    // 1b. Sandbox escape attempt when EDGETOOLS_INPUT_DIR is set -> exit 3 INVALID_INPUT
+    let sandbox_in = TempDirGuard::new("sandbox_in");
+    let sandbox_in_str = sandbox_in.0.to_string_lossy().into_owned();
+    let escaped = run_cli(
+        &[],
+        Some(br#"{"action":"triage","input_file":"../outside.exe"}"#),
+        &[("EDGETOOLS_INPUT_DIR", &sandbox_in_str)],
+    );
+    assert_eq!(escaped.status.code(), Some(3));
+    let esc_json =
+        parse_json(String::from_utf8_lossy(&escaped.stdout).trim()).expect("valid escape JSON");
+    assert_eq!(
+        esc_json.get("tool").and_then(|v| v.as_str()),
+        Some("edgetools-revkit2-rs")
+    );
+    assert_eq!(
+        esc_json.get("action").and_then(|v| v.as_str()),
+        Some("triage")
+    );
+    assert_eq!(
+        esc_json.get("status").and_then(|v| v.as_str()),
+        Some("rejected")
+    );
+    assert_eq!(
+        esc_json
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(|c| c.as_str()),
+        Some("INVALID_INPUT")
     );
 
     // 2. Empty stdin without EDGETOOLS_INPUT_DIR -> exit 2

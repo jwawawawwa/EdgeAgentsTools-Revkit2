@@ -5,7 +5,7 @@ use std::env;
 use std::io::{self, Read};
 use std::process;
 
-use edgetools_revkit2_rs::engine::dispatch;
+use edgetools_revkit2_rs::engine::{build_rejected_envelope, dispatch};
 use edgetools_revkit2_rs::engine::request::{
     parse_action_request_json, ActionKind, ActionRequest, QueryKind, MAX_DISASM_INSNS,
 };
@@ -129,14 +129,7 @@ fn parse_filter_arg(raw: &str) -> Result<String, String> {
 }
 
 fn make_rejected_json(message: &str) -> JsonValue {
-    JsonValue::obj(vec![
-        ("schemaVersion", JsonValue::str_val("3.0.0")),
-        ("status", JsonValue::str_val("rejected")),
-        (
-            "error",
-            JsonValue::obj(vec![("message", JsonValue::str_val(message))]),
-        ),
-    ])
+    build_rejected_envelope(None, "INVALID_REQUEST", message)
 }
 
 fn print_json_stdout(val: &JsonValue, pretty: bool) {

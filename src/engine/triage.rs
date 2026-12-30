@@ -1120,22 +1120,43 @@ pub(crate) fn attach_native_xrefs(
     strings: &mut [RichString],
     xref_idx: &XrefIndex,
 ) {
+    let format_refs = |hits: &[crate::engine::model::XrefHit]| -> Vec<String> {
+        let mut refs = Vec::new();
+        for h in hits.iter().take(4) {
+            let label = match &h.from_func {
+                Some(fname) => format!("{}@0x{:x}", fname, h.from_va),
+                None => format!("0x{:x}", h.from_va),
+            };
+            if !refs.contains(&label) {
+                refs.push(label);
+            }
+        }
+        refs
+    };
+
     for s in strings.iter_mut() {
         let Some(va) = s.va else {
             continue;
         };
         if let Some(hits) = xref_idx.to_target.get(&va) {
-            let mut refs = Vec::new();
-            for h in hits.iter().take(4) {
-                let label = match &h.from_func {
-                    Some(fname) => format!("{}@0x{:x}", fname, h.from_va),
-                    None => format!("0x{:x}", h.from_va),
-                };
-                if !refs.contains(&label) {
-                    refs.push(label);
-                }
+            s.xrefs = format_refs(hits);
+            continue;
+        }
+        // Trim accidental printable binary prefix bytes (e.g. `|MrUsage: ...` -> `Usage: ...`)
+        // when code directly references a suffix inside this extracted string.
+        for offset in 1..s.value.len() {
+            if !s.value.is_char_boundary(offset) || s.value.len() - offset < 4 {
+                continue;
             }
-            s.xrefs = refs;
+            let cand_va = va.saturating_add(offset as u64);
+            if let Some(hits) = xref_idx.to_target.get(&cand_va) {
+                s.value = s.value[offset..].to_string();
+                s.va = Some(cand_va);
+                s.offset = s.offset.saturating_add(offset as u64);
+                s.tag = classify_string_tag(&s.value).to_string();
+                s.xrefs = format_refs(hits);
+                break;
+            }
         }
     }
 }
@@ -2017,7 +2038,7 @@ pub(crate) fn run_triage(
             progress.emit("analyze", 55, "Extracting sections, strings, and cross-references");
             let (mut strings, compiler_paths_count, user_source_paths) =
                 extract_native_strings(data, info, req.min_len, false, false, None);
-            let (sym_map, str_map) = build_native_maps(info, &strings);
+            let (sym_map, mut str_map) = build_native_maps(info, &strings);
 
             if req.annotate_xrefs {
                 let xref_idx = build_xref_index(
@@ -2031,6 +2052,8 @@ pub(crate) fn run_triage(
                     MAX_XREF_SCAN_INSNS,
                 );
                 attach_native_xrefs(&mut strings, &xref_idx);
+                let (_, refreshed_str_map) = build_native_maps(info, &strings);
+                str_map = refreshed_str_map;
             }
             sort_ranked_strings(&mut strings);
 
@@ -3798,4 +3821,44 @@ pub(crate) fn run_triage(
         pyi_main_pyc,
         input_sha256,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::model::XrefHit;
+
+    #[test]
+    fn trims_printable_binary_prefix_when_xref_points_inside_string() {
+        let mut strings = vec![RichString {
+            value: "|MrUsage: ./tape <flag>".to_string(),
+            offset: 0x2035,
+            va: Some(0x402035),
+            section: ".rodata".to_string(),
+            tag: "generic".to_string(),
+            xrefs: Vec::new(),
+        }];
+        let mut to_target = BTreeMap::new();
+        to_target.insert(
+            0x402038,
+            vec![XrefHit {
+                from_va: 0x4014e7,
+                from_func: None,
+                kind: "data".to_string(),
+                insn: "mov edi, 0x402038".to_string(),
+                context: Vec::new(),
+            }],
+        );
+        let idx = XrefIndex {
+            to_target,
+            scanned_insns: 1,
+            capped: false,
+        };
+        attach_native_xrefs(&mut strings, &idx);
+        assert_eq!(strings[0].value, "Usage: ./tape <flag>");
+        assert_eq!(strings[0].va, Some(0x402038));
+        assert_eq!(strings[0].offset, 0x2038);
+        assert_eq!(strings[0].tag, "user_msg");
+        assert_eq!(strings[0].xrefs, vec!["0x4014e7".to_string()]);
+    }
 }

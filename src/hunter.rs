@@ -282,9 +282,19 @@ fn hunt_single_byte_xor(data: &[u8]) -> Vec<DecodedHit> {
                     }
                     if matched {
                         let is_flag_crib = crib.ends_with(b"{");
-                        // Anchor flag cribs at i; for other cribs expand backward while printable & non-NUL
+                        // Anchor flag cribs at i; allow expanding backward up to 8 prefix chars (e.g. PDSCTF{)
                         let mut s_start = i;
-                        if !is_flag_crib {
+                        if is_flag_crib {
+                            while s_start > 0 && (i - s_start) < 8 {
+                                let raw = data[s_start - 1];
+                                let c = raw ^ key;
+                                if raw != 0 && (c.is_ascii_alphanumeric() || c == b'_') {
+                                    s_start -= 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                        } else {
                             while s_start > 0 && (i - s_start) < 64 {
                                 let raw = data[s_start - 1];
                                 let c = raw ^ key;
@@ -468,4 +478,26 @@ fn hex_preview(slice: &[u8]) -> String {
         s.push_str(&format!("{:02x}", b));
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xor_hunter_expands_custom_flag_prefix() {
+        let plain = b"PDSCTF{Wow_You_Are_ASM_Master}";
+        let mut buf = b"\x00\x00\x00".to_vec();
+        for &b in plain {
+            buf.push(b ^ 0x55);
+        }
+        buf.push(0x00);
+        let hits = hunt_single_byte_xor(&buf);
+        assert!(
+            hits.iter()
+                .any(|h| h.key == Some(0x55) && h.decoded == "PDSCTF{Wow_You_Are_ASM_Master}"),
+            "hits: {:?}",
+            hits
+        );
+    }
 }

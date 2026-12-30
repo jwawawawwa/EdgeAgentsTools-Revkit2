@@ -271,8 +271,57 @@ fn normalize_x86_bitness(bitness: u32) -> u32 {
     }
 }
 
+fn are_complementary_jcc(a: Mnemonic, b: Mnemonic) -> bool {
+    matches!(
+        (a, b),
+        (Mnemonic::Je, Mnemonic::Jne)
+            | (Mnemonic::Jne, Mnemonic::Je)
+            | (Mnemonic::Ja, Mnemonic::Jbe)
+            | (Mnemonic::Jbe, Mnemonic::Ja)
+            | (Mnemonic::Jae, Mnemonic::Jb)
+            | (Mnemonic::Jb, Mnemonic::Jae)
+            | (Mnemonic::Jg, Mnemonic::Jle)
+            | (Mnemonic::Jle, Mnemonic::Jg)
+            | (Mnemonic::Jge, Mnemonic::Jl)
+            | (Mnemonic::Jl, Mnemonic::Jge)
+            | (Mnemonic::Js, Mnemonic::Jns)
+            | (Mnemonic::Jns, Mnemonic::Js)
+            | (Mnemonic::Jo, Mnemonic::Jno)
+            | (Mnemonic::Jno, Mnemonic::Jo)
+            | (Mnemonic::Jp, Mnemonic::Jnp)
+            | (Mnemonic::Jnp, Mnemonic::Jp)
+    )
+}
+
+#[inline]
+fn is_flower_starter(byte: u8) -> bool {
+    matches!(byte, 0xe8 | 0xe9 | 0xeb | 0x0f | 0x9a | 0x68 | 0x66)
+}
+
+/// Matches `add qword/dword ptr [rsp/esp], imm8/imm32; ret` returning `(delta, stub_len)`.
+fn match_add_sp_ret_delta(bytes: &[u8], off: usize) -> Option<(usize, usize)> {
+    let s = bytes.get(off..)?;
+    if s.len() >= 6 && s[..4] == [0x48, 0x83, 0x04, 0x24] && s[5] == 0xc3 {
+        let d = i8::from_ne_bytes([s[4]]);
+        return (d > 0).then_some((d as usize, 6));
+    }
+    if s.len() >= 5 && s[..3] == [0x83, 0x04, 0x24] && s[4] == 0xc3 {
+        let d = i8::from_ne_bytes([s[3]]);
+        return (d > 0).then_some((d as usize, 5));
+    }
+    if s.len() >= 9 && s[..4] == [0x48, 0x81, 0x04, 0x24] && s[8] == 0xc3 {
+        let d = i32::from_le_bytes([s[4], s[5], s[6], s[7]]);
+        return (d > 0 && d <= 32).then_some((d as usize, 9));
+    }
+    if s.len() >= 8 && s[..3] == [0x81, 0x04, 0x24] && s[7] == 0xc3 {
+        let d = i32::from_le_bytes([s[3], s[4], s[5], s[6]]);
+        return (d > 0 && d <= 32).then_some((d as usize, 8));
+    }
+    None
+}
+
 /// Disassemble up to `max_insns` (clamped to `MAX_DISASM_INSNS = 300`) x86/x86_64 instructions
-/// with inline symbol/string annotations and lightweight CFG summary.
+/// with inline symbol/string annotations, anti-disasm flower-byte auto-skipping, and CFG summary.
 pub fn disasm_x86_window(
     bytes: &[u8],
     start_va: u64,
@@ -319,6 +368,8 @@ pub fn disasm_x86_window(
     let mut refs_strings = BTreeSet::new();
     let mut has_loop = false;
     let mut stopped_cleanly = false;
+    let mut prev_jcc: Option<(Mnemonic, u64)> = None;
+    let mut skipped_flowers: Vec<u64> = Vec::new();
 
     while decoder.can_decode() && lines.len() < cap {
         let instr = decoder.decode();
@@ -396,6 +447,88 @@ pub fn disasm_x86_window(
             branch_target,
         });
 
+        // Anti-disassembly / flower-instruction auto-skip:
+        // 1) Complementary conditional branch pair (e.g. `jne +2; je +1; db 0xe8`, or `jz +n; jnz +n`)
+        // 2) Short unconditional `jmp +1/+2` jumping directly over a fake opcode starter (`0xe8`/`0xe9`/`0x0f`/`0x9a`)
+        // 3) `call $+1+k; <junk>; add qword/dword ptr [rsp/esp], delta; ret; <junk>` trampoline
+        let cur_mnem = instr.mnemonic();
+        let pos = decoder.position();
+        let rem_len = bytes.len().saturating_sub(pos);
+        let mut skip_len: Option<usize> = None;
+        let mut skip_reason: Option<String> = None;
+
+        if flow == X86Flow::Call {
+            if let Some(t) = extract_x86_call_target(&instr) {
+                if t > next_ip && (t - next_ip) <= 8 {
+                    let stub_off = (t - next_ip) as usize;
+                    if let Some(delta) = match_add_sp_ret_delta(bytes, pos + stub_off) {
+                        let stub_min_end = stub_off + delta.1;
+                        if delta.0 >= stub_min_end && delta.0 <= 32 && delta.0 <= rem_len {
+                            skip_len = Some(delta.0);
+                            skip_reason = Some(format!(
+                                "call+add[sp]+ret trampoline ({} byte(s) -> 0x{:x})",
+                                delta.0,
+                                next_ip.saturating_add(delta.0 as u64)
+                            ));
+                        }
+                    }
+                }
+            }
+            prev_jcc = None;
+        } else if flow == X86Flow::ConditionalBranch {
+            if let Some(cur_t) = branch_target {
+                if let Some((pm, pt)) = prev_jcc {
+                    if are_complementary_jcc(pm, cur_mnem) && rem_len > 0 {
+                        if pt == cur_t && cur_t > next_ip && (cur_t - next_ip) <= 8 {
+                            skip_len = Some((cur_t - next_ip) as usize);
+                        } else if ((pt == next_ip && cur_t > next_ip && (cur_t - next_ip) <= 4)
+                            || (cur_t == next_ip && pt > next_ip && (pt - next_ip) <= 4))
+                            && is_flower_starter(bytes[pos])
+                        {
+                            let far = pt.max(cur_t);
+                            skip_len = Some((far - next_ip) as usize);
+                        }
+                    }
+                }
+                prev_jcc = Some((cur_mnem, cur_t));
+            } else {
+                prev_jcc = None;
+            }
+        } else {
+            if flow == X86Flow::UnconditionalBranch && rem_len > 0 {
+                if let Some(t) = branch_target {
+                    if t > next_ip
+                        && (t - next_ip) <= 2
+                        && matches!(bytes[pos], 0xe8 | 0xe9 | 0x0f | 0x9a)
+                    {
+                        skip_len = Some((t - next_ip) as usize);
+                    }
+                }
+            }
+            prev_jcc = None;
+        }
+
+        if let Some(slen) = skip_len {
+            if slen > 0 && slen <= rem_len && lines.len() < cap {
+                let junk = &bytes[pos..pos + slen];
+                let hex_str = junk
+                    .iter()
+                    .map(|b| format!("0x{:02x}", b))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let note = skip_reason.unwrap_or_else(|| format!("{} flower byte(s)", slen));
+                lines.push(format!(
+                    "0x{:x}: db {} ; [anti-disasm] auto-skipped {}",
+                    next_ip, hex_str, note
+                ));
+                skipped_flowers.push(next_ip);
+                let _ = decoder.set_position(pos + slen);
+                decoder.set_ip(next_ip.saturating_add(slen as u64));
+                prev_jcc = None;
+                continue;
+            }
+        }
+
         if stop_at_ret {
             if flow == X86Flow::Return {
                 stopped_cleanly = true;
@@ -452,6 +585,22 @@ pub fn disasm_x86_window(
         }
     }
 
+    let note = if skipped_flowers.is_empty() {
+        None
+    } else {
+        let addrs = skipped_flowers
+            .iter()
+            .take(8)
+            .map(|a| format!("0x{:x}", a))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!(
+            "auto-skipped {} anti-disasm flower site(s): {}",
+            skipped_flowers.len(),
+            addrs
+        ))
+    };
+
     DisasmResult {
         arch,
         start_va: Some(start_va),
@@ -464,7 +613,7 @@ pub fn disasm_x86_window(
             has_loop,
         },
         truncated,
-        note: None,
+        note,
     }
 }
 
@@ -771,4 +920,71 @@ pub fn detect_x86_main_candidate(
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_skips_complementary_jcc_flower_byte() {
+        // push rbx; xor rbx, rbx; test rbx, rbx; jne +2; je +1; db 0xe8; pop rbx; xor eax, eax; ret
+        let code = vec![
+            0x53, 0x48, 0x31, 0xdb, 0x48, 0x85, 0xdb, 0x75, 0x02, 0x74, 0x01, 0xe8, 0x5b, 0x31,
+            0xc0, 0xc3,
+        ];
+        let res = disasm_x86_window(
+            &code,
+            0x401000,
+            64,
+            32,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            true,
+        );
+        let joined = res.lines.join("\n");
+        assert!(joined.contains("[anti-disasm]"), "lines:\n{}", joined);
+        assert!(joined.contains("0x40100c: pop rbx"), "lines:\n{}", joined);
+        assert!(joined.contains("ret"), "lines:\n{}", joined);
+        assert!(res.note.as_deref().unwrap_or("").contains("anti-disasm"));
+    }
+
+    #[test]
+    fn auto_skips_short_jmp_over_fake_call_byte() {
+        // jmp +1; db 0xe8; xor eax, eax; ret
+        let code = vec![0xeb, 0x01, 0xe8, 0x31, 0xc0, 0xc3];
+        let res = disasm_x86_window(
+            &code,
+            0x401000,
+            64,
+            16,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            true,
+        );
+        let joined = res.lines.join("\n");
+        assert!(joined.contains("db 0xe8 ; [anti-disasm]"), "lines:\n{}", joined);
+        assert!(joined.contains("0x401003: xor eax, eax"), "lines:\n{}", joined);
+    }
+
+    #[test]
+    fn auto_skips_call_add_rsp_ret_trampoline() {
+        // call +6 (0x4013db); db 0x83; add qword ptr [rsp], 8; ret; db 0xf3; xor eax, eax; ret
+        let code = vec![
+            0xe8, 0x01, 0x00, 0x00, 0x00, 0x83, 0x48, 0x83, 0x04, 0x24, 0x08, 0xc3, 0xf3, 0x31,
+            0xc0, 0xc3,
+        ];
+        let res = disasm_x86_window(
+            &code,
+            0x4013d5,
+            64,
+            16,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            true,
+        );
+        let joined = res.lines.join("\n");
+        assert!(joined.contains("call+add[sp]+ret trampoline"), "lines:\n{}", joined);
+        assert!(joined.contains("0x4013e2: xor eax, eax"), "lines:\n{}", joined);
+    }
 }
