@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="201" height="20" role="img" aria-label="runtime: pure Rust / zero FFI">
+  <title>runtime: pure Rust / zero FFI</title>
+  <rect x="0.5" y="0.5" width="200" height="19" rx="3" fill="#161b22" stroke="#30363d"/>
+  <rect x="61" y="1" width="139" height="18" rx="2" fill="#0d1117"/>
+  <line x1="61" y1="0.5" x2="61" y2="19.5" stroke="#30363d"/>
+  <g font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" text-rendering="geometricPrecision">
+    <text x="30.5" y="13.5" fill="#8b949e" text-anchor="middle" font-weight="500">runtime</text>
+    <circle cx="71" cy="10" r="2.75" fill="#8b949e"/>
+    <text x="79" y="13.5" fill="#c9d1d9" font-weight="600">pure Rust / zero FFI</text>
+  </g>
+</svg>

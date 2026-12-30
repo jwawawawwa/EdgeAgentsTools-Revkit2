@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="114" height="20" role="img" aria-label="release: v0.4.0">
+  <title>release: v0.4.0</title>
+  <rect x="0.5" y="0.5" width="113" height="19" rx="3" fill="#161b22" stroke="#30363d"/>
+  <rect x="58" y="1" width="55" height="18" rx="2" fill="#0d1117"/>
+  <line x1="58" y1="0.5" x2="58" y2="19.5" stroke="#30363d"/>
+  <g font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" text-rendering="geometricPrecision">
+    <text x="29.0" y="13.5" fill="#8b949e" text-anchor="middle" font-weight="500">release</text>
+    <circle cx="68" cy="10" r="2.75" fill="#58a6ff"/>
+    <text x="76" y="13.5" fill="#e6edf3" font-weight="600">v0.4.0</text>
+  </g>
+</svg>
